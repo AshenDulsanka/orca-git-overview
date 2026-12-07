@@ -708,7 +708,7 @@ export async function findIconThemes(root = orcaPluginsDir()): Promise<FoundIcon
   const darkDef = pick.themes.find((t) => t.id === 'material') ?? pick.themes.find((t) => !t.id.endsWith('-light')) ?? pick.themes[0];
   const lightDef = pick.themes.find((t) => t.id === `${darkDef.id}-light`) ?? darkDef;
   const load = async (path: string): Promise<IconTheme | null> => {
-    const file = insideDir(pick.dir, path);
+    const file = await realInside(pick.dir, path);
     if (!file) return null;
     return normalizeIconTheme(JSON.parse(await readFile(file, 'utf8').catch(() => 'null')));
   };
@@ -723,6 +723,22 @@ export function insideDir(dir: string, rel: string): string | null {
   if (typeof rel !== 'string' || !rel || rel.includes('\0') || isAbsolute(rel)) return null;
   if (rel.split(/[\\/]/).includes('..')) return null;
   return join(dir, rel);
+}
+
+/**
+ * Like `insideDir`, but on disk: the real path (links in any parent folder resolved) must stay
+ * inside the real `dir`, and must be a file. Null otherwise.
+ */
+export async function realInside(dir: string, rel: string): Promise<string | null> {
+  const file = insideDir(dir, rel);
+  if (!file) return null;
+  try {
+    const [base, target] = await Promise.all([realpath(dir), realpath(file)]);
+    const st = await stat(target);
+    return st.isFile() && target.startsWith(base + sep) ? target : null;
+  } catch {
+    return null;
+  }
 }
 
 const MAX_ICON_BYTES = 256 << 10;
@@ -824,9 +840,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const allowed = new Set([...iconIds(t.dark), ...iconIds(t.light)]);
     for (const id of ids.slice(0, 200)) {
       if (typeof id !== 'string' || !allowed.has(id) || !id.toLowerCase().endsWith('.svg')) continue;
-      const file = insideDir(t.dir, id);
+      const file = await realInside(t.dir, id);
       if (!file) continue;
-      const st = await lstat(file).catch(() => null);
+      const st = await stat(file).catch(() => null);
       if (!st?.isFile() || st.size > MAX_ICON_BYTES) continue;
       const svg = await readFile(file).catch(() => null);
       // Mostrate come <img>: un SVG così non esegue script.

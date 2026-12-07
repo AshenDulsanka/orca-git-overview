@@ -734,23 +734,38 @@ const themeNow = (): IconTheme | null =>
       : (iconThemes.dark ?? iconThemes.light);
 
 /** Chiede in un colpo solo le immagini mancanti e le assegna a ogni <img> che le aspetta. */
+/** Plain file outline, for icon ids the worker did not return (missing or refused). */
+const ICON_MISSING =
+  'data:image/svg+xml;base64,' +
+  btoa(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8b8b8b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></svg>',
+  );
+const ICON_BATCH = 200;
+
+function applyIcon(id: string, url: string): void {
+  iconData.set(id, url);
+  for (const img of document.querySelectorAll<HTMLImageElement>('img[data-icon]'))
+    if (img.dataset.icon === id) img.src = url;
+}
+
+/** Chiede le immagini mancanti a lotti (il worker ne accetta 200 per volta) finché la coda è vuota. */
 function requestIcons(): void {
   if (iconTimer !== undefined) return;
   iconTimer = window.setTimeout(async () => {
-    iconTimer = undefined;
-    const ids = [...iconWanted].filter((id) => !iconData.has(id)).slice(0, 200);
-    iconWanted.clear();
-    if (!ids.length) return;
-    try {
-      const r = await req('icons.get', { ids });
-      for (const [id, url] of Object.entries(r.icons)) {
-        iconData.set(id, url);
-        for (const img of document.querySelectorAll<HTMLImageElement>('img[data-icon]'))
-          if (img.dataset.icon === id) img.src = url;
+    while (iconWanted.size) {
+      const ids = [...iconWanted].filter((id) => !iconData.has(id)).slice(0, ICON_BATCH);
+      for (const id of ids) iconWanted.delete(id);
+      for (const id of [...iconWanted]) if (iconData.has(id)) iconWanted.delete(id);
+      if (!ids.length) break;
+      let got: Record<string, string> = {};
+      try {
+        got = (await req('icons.get', { ids })).icons;
+      } catch {
+        /* worker non raggiungibile: segnaposto per questo lotto */
       }
-    } catch {
-      /* senza icone: restano i segnaposto */
+      for (const id of ids) applyIcon(id, got[id] ?? ICON_MISSING);
     }
+    iconTimer = undefined;
   }, 0);
 }
 
@@ -824,6 +839,7 @@ function dropdown(o: {
       title: o.label,
       'aria-label': o.label,
       'aria-haspopup': 'listbox',
+      'data-dd': o.label,
     },
     o.icon,
     h('span', { class: 'dd-label' }, cur?.label ?? o.value),
@@ -1845,13 +1861,22 @@ app.addEventListener(
 
 function render(): void {
   hideTip();
-  closePopover();
   // Il campo di filtro viene ricreato: se aveva il fuoco glielo si ridà (la digitazione non si ferma).
   const focused = document.activeElement as HTMLElement | null;
   const refocus = focused?.matches?.('input.filter') ? (focused.getAttribute('aria-label') ?? '') : null;
   applyColorScheme();
   const repo = selectedRepo();
   app.replaceChildren(repo ? viewRepo(repo) : viewList());
+  // Un menu aperto resta aperto (un refresh in background non deve chiuderlo mentre si scrive):
+  // si aggancia al pulsante ricreato con la stessa chiave, oppure si chiude se non c'è più.
+  if (popover) {
+    const key = popover.anchor.dataset.dd;
+    const next = key
+      ? [...app.querySelectorAll<HTMLElement>('[data-dd]')].find((b) => b.dataset.dd === key)
+      : undefined;
+    if (next) popover.anchor = next;
+    else closePopover();
+  }
   for (const el of app.querySelectorAll<HTMLElement>('[data-scroll]')) {
     const v = scrollMemo.get(el.dataset.scroll!);
     if (v) el.scrollTop = v;

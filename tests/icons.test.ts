@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileIconId, folderIconId, iconIds, normalizeIconTheme } from '../shared/icons';
-import { findIconThemes, insideDir, orcaPluginsDir } from '../src/worker';
+import { findIconThemes, insideDir, orcaPluginsDir, realInside } from '../src/worker';
 
 const raw = {
   schemaVersion: 1,
@@ -80,6 +80,30 @@ test('icons: findIconThemes prefers Material and its light variant, from plugins
     assert.equal(found.dark.fileExtensions.ts, 'icons/ts.svg');
     assert.equal(found.light.fileExtensions.ts, 'icons/ts_light.svg');
     assert.equal(await findIconThemes(join(root, 'missing')), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('icons: realInside refuses a file reached through a linked parent folder', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-link-'));
+  try {
+    const plugin = join(root, 'plugin');
+    const outside = join(root, 'outside');
+    mkdirSync(join(plugin, 'icons'), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(plugin, 'icons', 'ok.svg'), '<svg/>');
+    writeFileSync(join(outside, 'secret.svg'), '<svg/>');
+    assert.ok(await realInside(plugin, 'icons/ok.svg'));
+    assert.equal(await realInside(plugin, 'icons'), null); // a folder, not a file
+    assert.equal(await realInside(plugin, 'icons/missing.svg'), null);
+    let linked = true;
+    try {
+      symlinkSync(outside, join(plugin, 'linked'), 'junction');
+    } catch {
+      linked = false; // links not allowed on this machine: nothing more to check
+    }
+    if (linked) assert.equal(await realInside(plugin, 'linked/secret.svg'), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
