@@ -113,6 +113,8 @@ const S = {
     /** Files of the ignored folders opened so far, per folder. */
     dirFiles: Map<string, FileEntry[]>;
     dirLoading: Set<string>;
+    /** Ignored folders that could not be listed: tried again when opened again. */
+    dirFailed: Set<string>;
     loading: boolean;
     note: string;
     sel: string | null;
@@ -509,6 +511,7 @@ async function loadTree(path: string): Promise<void> {
     ignoredDirs: prev?.ignoredDirs ?? ([] as string[]),
     dirFiles: prev?.dirFiles ?? new Map<string, FileEntry[]>(),
     dirLoading: new Set<string>(),
+    dirFailed: new Set<string>(),
     loading: true,
     note: '',
     sel: prev?.sel ?? null,
@@ -544,14 +547,18 @@ async function loadIgnoredDirs(T: NonNullable<typeof S.tree>, dirs: string[]): P
   try {
     // One request for all of them: one git scan in the worker, one shared file cap.
     const a = await req('repo.ignoredDir', { path: T.path, dirs: todo }, 60_000);
-    for (const d of todo)
+    // Only folders actually listed are cached; skipped ones stay pending, failed ones retry on open.
+    for (const [d, list] of Object.entries(a.files)) {
+      T.dirFailed.delete(d);
       T.dirFiles.set(
         d,
-        (a.files[d] ?? []).map((p: string) => ({ path: p, code: '', added: null, deleted: null, ignored: true })),
+        list.map((p: string) => ({ path: p, code: '', added: null, deleted: null, ignored: true })),
       );
+    }
+    for (const d of a.failed) T.dirFailed.add(d);
     if (a.truncated.length) T.note = t('ignoredCapped', { dir: a.truncated.join(', ') });
   } catch (e) {
-    for (const d of todo) T.dirFiles.set(d, []);
+    for (const d of todo) T.dirFailed.add(d);
     T.note = msg(e);
   }
   for (const d of todo) T.dirLoading.delete(d);
@@ -1742,7 +1749,8 @@ function treeNodes<T extends FileEntry>(
   lazy: boolean,
   depth = 0,
   prefix = '',
-  onPending?: (dir: string) => void,
+  /** An unlisted ignored folder is shown open: load it (`retry`: opened by the user). Returns the text to show. */
+  onPending?: (dir: string, retry: boolean) => string,
 ): Node[] {
   const out: Node[] = [];
   for (const d of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1752,10 +1760,10 @@ function treeNodes<T extends FileEntry>(
     // In `S.closed` = invertito rispetto al default (chiuso se lazy, aperto altrimenti).
     const open = lazy ? S.closed.has(key) : !S.closed.has(key);
     const body = h('div', { class: 'tree-body' });
-    const fill = () => {
+    const fill = (retry = false) => {
       if (cur.pending) {
-        onPending?.(cur.pending);
-        if (!body.hasChildNodes()) body.append(h('div', { class: 'muted', style: indent(depth + 1) }, t('loading')));
+        const text = onPending?.(cur.pending, retry) ?? t('loading');
+        body.replaceChildren(h('div', { class: 'muted', style: indent(depth + 1) }, text));
         return;
       }
       if (!body.hasChildNodes())
@@ -1773,7 +1781,7 @@ function treeNodes<T extends FileEntry>(
     );
     const det = h('details', { open }, summary, body);
     det.addEventListener('toggle', () => {
-      if (det.open) fill();
+      if (det.open) fill(true);
       if (det.open === lazy) S.closed.add(key);
       else S.closed.delete(key);
       const next = folderIcon(name, det.open);
@@ -1984,7 +1992,12 @@ function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElem
       true,
       0,
       '',
-      (dir) => void loadIgnoredDirs(T, [dir]),
+      (dir, retry) => {
+        // A failed folder is tried again only when the user opens it, never on each render.
+        if (T.dirFailed.has(dir) && !retry) return t('ignoredFailed');
+        void loadIgnoredDirs(T, [dir]);
+        return t('loading');
+      },
     ),
   );
 }

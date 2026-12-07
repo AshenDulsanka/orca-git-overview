@@ -1377,23 +1377,33 @@ export default function activate(orca: OrcaWorkerApi): void {
       30_000,
     );
     const ignored = new Set(splitIgnored(ign).dirs);
-    if (rels.some((r) => !ignored.has(r))) throw new Error('not an ignored folder');
     const files: Record<string, string[]> = {};
     const truncated: string[] = [];
+    const skipped: string[] = [];
+    const failed: string[] = [];
     let budget = MAX_IGNORED_DIR;
     for (const rel of rels) {
-      if (budget <= 0) {
-        files[rel] = [];
-        truncated.push(rel);
+      // Gone, no longer ignored, or a link out of the repo: that folder only fails.
+      if (!ignored.has(rel)) {
+        failed.push(rel);
         continue;
       }
-      await assertInside(path, rel);
+      if (budget <= 0) {
+        skipped.push(rel); // the shared cap is used up: the panel asks for it again on its own
+        continue;
+      }
+      try {
+        await assertInside(path, rel);
+      } catch {
+        failed.push(rel);
+        continue;
+      }
       const r = await listDir(join(path, rel), rel, budget);
       files[rel] = r.files;
       budget -= r.files.length;
       if (r.truncated) truncated.push(rel);
     }
-    return { files, truncated };
+    return { files, truncated, skipped, failed };
   });
 
   orca.panels.handle('file.diff', async ({ path, file, group }) => {

@@ -141,8 +141,11 @@ declare module 'orca' {
     };
     'repo.ignoredDir': {
       input: { path: string; dirs: string[] };
-      /** files per folder; truncated: folders only partly (or not) listed, over the shared cap. */
-      output: { files: Record<string, string[]>; truncated: string[] };
+      /**
+       * files per folder listed; truncated: listed only in part (shared cap); skipped: not listed,
+       * cap used up (ask again); failed: gone or no longer ignored.
+       */
+      output: { files: Record<string, string[]>; truncated: string[]; skipped: string[]; failed: string[] };
     };
     /** Scrive su .git (refs remoti): solo su azione esplicita dell'utente. Un repo per richiesta. */
     'repo.fetch': {

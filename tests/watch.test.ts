@@ -83,8 +83,14 @@ test('repo.ignoredDir lists only folders git reports as ignored', async () => {
       files: Record<string, string[]>;
       truncated: string[];
     };
-    assert.deepEqual(listed, { files: { deps: ['deps/pkg/index.js'] }, truncated: [] });
-    await assert.rejects(w.request('repo.ignoredDir', { path: repo, dirs: ['src'] }));
+    assert.deepEqual(listed, { files: { deps: ['deps/pkg/index.js'] }, truncated: [], skipped: [], failed: [] });
+    // A folder that is not ignored (or is gone) fails alone; the others are still listed.
+    const mixed = (await w.request('repo.ignoredDir', { path: repo, dirs: ['src', 'deps', 'gone'] })) as {
+      files: Record<string, string[]>;
+      failed: string[];
+    };
+    assert.deepEqual(mixed.files, { deps: ['deps/pkg/index.js'] });
+    assert.deepEqual(mixed.failed, ['src', 'gone']);
     await assert.rejects(w.request('repo.ignoredDir', { path: repo, dirs: ['deps', '.git'] }));
   } finally {
     w.deactivate();
