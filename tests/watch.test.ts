@@ -32,18 +32,21 @@ test('repo.wait answers as soon as a file is added to the open repo', async () =
   });
   const w = await mountWorker(worker, { host });
   try {
-    const first = (await w.request('repo.wait', { path: repo })) as { version: number; watching: boolean };
+    const first = (await w.request('repo.wait', { path: repo })) as { version: number; gen: string; watching: boolean };
     assert.equal(first.watching, true);
     const started = Date.now();
-    const waiting = w.request('repo.wait', { path: repo, version: first.version });
+    const waiting = w.request('repo.wait', { path: repo, version: first.version, gen: first.gen });
     setTimeout(() => writeFileSync(join(repo, 'new-file.txt'), 'hello'), 300);
     const next = (await waiting) as { version: number; changed: boolean };
     assert.equal(next.changed, true);
     assert.ok(next.version > first.version);
     assert.ok(Date.now() - started < 10_000, 'answered long before the 25 s timeout');
     // An older version answers at once: the panel never misses a change made between two waits.
-    const late = (await w.request('repo.wait', { path: repo, version: first.version })) as { changed: boolean };
+    const late = (await w.request('repo.wait', { path: repo, version: first.version, gen: first.gen })) as { changed: boolean };
     assert.equal(late.changed, true);
+    // A cursor from another watcher (the worker restarted) answers at once too.
+    const other = (await w.request('repo.wait', { path: repo, version: (next as { version: number }).version, gen: 'old' })) as { changed: boolean };
+    assert.equal(other.changed, true);
   } finally {
     w.deactivate();
     rmSync(root, { recursive: true, force: true });

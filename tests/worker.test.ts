@@ -32,6 +32,7 @@ test('parseStatus: branch, upstream, ahead/behind e conteggi', () => {
     '# branch.head develop',
     '# branch.upstream origin/develop',
     '# branch.ab +2 -1',
+    '# stash 3',
     '1 M. N... 100644 100644 100644 a b staged.ts',
     '1 .M N... 100644 100644 100644 a b dirty.ts',
     '1 MM N... 100644 100644 100644 a b both.ts',
@@ -43,6 +44,7 @@ test('parseStatus: branch, upstream, ahead/behind e conteggi', () => {
   assert.equal(s.upstream, 'origin/develop');
   assert.deepEqual([s.ahead, s.behind], [2, 1]);
   assert.deepEqual([s.staged, s.unstaged, s.untracked, s.conflicts], [2, 2, 1, 1]);
+  assert.equal(s.stash, 3);
   assert.equal(parseStatus('# branch.head (detached)').detached, true);
 });
 
