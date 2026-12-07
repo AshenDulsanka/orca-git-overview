@@ -1,5 +1,6 @@
 /** Workspace come lo elenca `workspace.list` (solo i campi usati per riconoscere quello attivo). */
 export interface WsInfo {
+  id?: string;
   name: string;
   path: string;
   branch: string | null;
@@ -29,9 +30,13 @@ const baseName = (path: string): string =>
  */
 export function pickWorkspace<T extends WsInfo>(
   list: T[],
-  ctx: { displayName: string; branch: string },
+  ctx: { displayName: string; branch: string; workspaceId?: string },
   terminalPaths: string[],
 ): WsPick<T> {
+  // Newer Orca names the active workspace exactly: every main checkout is called `main` on
+  // `main`, so name and branch alone cannot tell personal-home from ashen-home.
+  const byId = ctx.workspaceId ? list.find((w) => w.id === ctx.workspaceId) : undefined;
+  if (byId) return { kind: 'found', ws: byId };
   const named = list.filter((w) => w.name === ctx.displayName);
   let same = named.length ? named : list.filter((w) => baseName(w.path) === ctx.displayName);
   const sameBranch = same.filter((w) => shortBranch(w.branch) === shortBranch(ctx.branch));
