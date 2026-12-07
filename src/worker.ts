@@ -753,6 +753,54 @@ const MAX_ICON_BYTES = 256 << 10;
  * HEAD, refs, a fetch); git's object store and logs do not. The plugin's own previews and dependency
  * folders never count. Null (the platform did not say which file): counts.
  */
+/** Splits `git ls-files --ignored --directory -z` output into folders (`dir/`) and files. */
+export function splitIgnored(out: string): { files: string[]; dirs: string[] } {
+  const files: string[] = [];
+  const dirs: string[] = [];
+  for (const p of new Set(out.split('\0').filter(Boolean))) {
+    if (p === '.git/' || p.startsWith('.git/')) continue;
+    if (p.endsWith('/')) dirs.push(p.slice(0, -1));
+    else files.push(p);
+  }
+  return { files: files.sort(), dirs: dirs.sort() };
+}
+
+export const MAX_IGNORED_DIR = 5000;
+
+/**
+ * Every file under `abs`, as `rel/...` paths with `/`, at most `max`. Links (and junctions) are
+ * listed as entries but never entered; `.git` folders are skipped.
+ */
+export async function listDir(
+  abs: string,
+  rel: string,
+  max: number,
+): Promise<{ files: string[]; truncated: boolean }> {
+  const files: string[] = [];
+  let truncated = false;
+  const walk = async (dirAbs: string, dirRel: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      if (files.length >= max) {
+        truncated = true;
+        return;
+      }
+      const r = `${dirRel}/${e.name}`;
+      if (e.isDirectory()) {
+        if (e.name !== '.git') await walk(join(dirAbs, e.name), r);
+      } else files.push(r);
+    }
+  };
+  await walk(abs, rel);
+  return { files, truncated };
+}
+
 export function isRelevantChange(name: string | null | undefined): boolean {
   if (!name) return true;
   const p = String(name).replace(/\\/g, '/');
@@ -1299,7 +1347,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       30_000,
     );
     const all = [...new Set(out.split('\0').filter(Boolean))].sort();
-    return { files: all.slice(0, MAX_TREE), total: all.length };
+    // Ignored files too, shown greyed like in VS Code. --directory: a wholly ignored folder
+    // (node_modules, dist) comes as one `dir/` entry, listed only when opened (`repo.ignoredDir`).
+    const ign = await git(
+      path,
+      ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+      30_000,
+    ).catch(() => '');
+    const ignored = splitIgnored(ign);
+    return {
+      files: all.slice(0, MAX_TREE),
+      total: all.length,
+      ignoredFiles: ignored.files.slice(0, MAX_TREE),
+      ignoredDirs: ignored.dirs.slice(0, MAX_TREE),
+    };
+  });
+
+  /** The files of an ignored folder (opened in the Files tab). Links are listed, never followed. */
+  orca.panels.handle('repo.ignoredDir', async ({ path, dir }) => {
+    await assertRepo(path);
+    assertRel(dir);
+    await assertInside(path, dir);
+    return listDir(join(path, dir), dir.replace(/[\\/]+$/, ''), MAX_IGNORED_DIR);
   });
 
   orca.panels.handle('file.diff', async ({ path, file, group }) => {

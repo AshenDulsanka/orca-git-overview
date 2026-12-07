@@ -45,6 +45,8 @@ export interface FileEntry {
   code: string;
   added: number | null;
   deleted: number | null;
+  /** Hidden by .gitignore (Files tab): shown greyed. */
+  ignored?: boolean;
 }
 
 export interface ChangedFile extends FileEntry {
@@ -134,7 +136,12 @@ declare module 'orca' {
     /** Every tracked file plus new files that are not ignored (`git ls-files`), sorted. */
     'repo.tree': {
       input: { path: string };
-      output: { files: string[]; total: number };
+      /** ignoredFiles/ignoredDirs: what .gitignore hides; a folder's files come from repo.ignoredDir. */
+      output: { files: string[]; total: number; ignoredFiles: string[]; ignoredDirs: string[] };
+    };
+    'repo.ignoredDir': {
+      input: { path: string; dir: string };
+      output: { files: string[]; truncated: boolean };
     };
     /** Scrive su .git (refs remoti): solo su azione esplicita dell'utente. Un repo per richiesta. */
     'repo.fetch': {
