@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  findRepos,
   assertHash,
   assertRel,
   capDiff,
@@ -159,4 +163,34 @@ test('capDiff: sotto il limite non tronca, sopra sì e lo segnala', () => {
   const big = capDiff('x'.repeat(400_001));
   assert.equal(big.truncated, true);
   assert.equal(big.diff.length, 400_000);
+});
+
+test('findRepos: repos up to three levels deep, never inside a repo, links and worktrees skipped', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-'));
+  try {
+    const repo = (rel: string) => mkdirSync(join(root, rel, '.git'), { recursive: true });
+    repo('personal-home');
+    repo('accessarche/order-mate');
+    repo('accessarche/order-mate/nested'); // inside a repo: not listed
+    repo('a/b/deep');
+    repo('a/b/c/too-deep'); // fourth level: not listed
+    repo('.hidden/x');
+    repo('node_modules/pkg');
+    mkdirSync(join(root, 'misc/worktree'), { recursive: true });
+    writeFileSync(join(root, 'misc/worktree/.git'), 'gitdir: elsewhere'); // linked worktree
+    try {
+      symlinkSync(join(root, 'accessarche'), join(root, 'link'), 'junction');
+    } catch {
+      /* links not allowed here: nothing to check */
+    }
+    assert.deepEqual(await findRepos(root), [
+      'a/b/deep',
+      'accessarche/order-mate',
+      'personal-home',
+    ]);
+    assert.deepEqual(await findRepos(''), []);
+    assert.deepEqual(await findRepos(join(root, 'missing')), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

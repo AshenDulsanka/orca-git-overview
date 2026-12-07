@@ -51,7 +51,7 @@ const req = <K extends keyof Requests>(
 let lang: Lang = 'en';
 let t: Translate = makeT(lang);
 
-type Tab = 'changes' | 'branches' | 'graph';
+type Tab = 'changes' | 'files' | 'branches' | 'graph';
 
 interface GraphState {
   commits: GraphCommit[];
@@ -100,6 +100,16 @@ const S = {
   switchNote: null as { ok: boolean; message: string } | null,
   graph: null as null | GraphState,
   graphRemotes: true,
+  /** Files tab: every file of the selected repo (`git ls-files`). */
+  tree: null as null | {
+    path: string;
+    files: FileEntry[];
+    total: number;
+    loading: boolean;
+    note: string;
+    sel: string | null;
+  },
+  treeFilter: '',
   fileView: 'tree' as 'flat' | 'tree',
   hist: null as null | {
     file: string;
@@ -124,7 +134,11 @@ const openFailure = (reason: string | undefined, path: string): string =>
       ? t('reasonPreviewUnsafe')
       : reason === 'no-workspace'
         ? t('reasonNoWorkspace', { path })
-        : t('diffNotOpened');
+        : reason === 'not-file'
+          ? t('reasonNotFile')
+          : reason === 'too-large'
+            ? t('reasonTooLarge')
+            : t('diffNotOpened');
 
 /** `source` di repos.list: `workspace:NOME`, `parent:NOME` (workspace = singolo repo) oppure `setting`. */
 const sourceLabel = (s: string): string =>
@@ -272,6 +286,7 @@ function resetDetail(path: string | null): void {
   S.switchNote = null;
   S.graph = null;
   S.hist = null;
+  S.tree = null;
 }
 
 let filesSeq = 0;
@@ -320,6 +335,7 @@ async function select(path: string): Promise<void> {
   render();
   void loadFiles(path);
   if (S.tab === 'graph') void loadGraph(path);
+  if (S.tab === 'files') void loadTree(path);
   try {
     const b = await req('repo.branches', { path });
     if (S.selected === path) S.branches = b.branches;
@@ -327,6 +343,44 @@ async function select(path: string): Promise<void> {
     S.failure = msg(e);
   }
   render();
+}
+
+let treeSeq = 0;
+
+/** Loads the Files tab: every file of the repo. Keeps the selected file when reloading the same repo. */
+async function loadTree(path: string): Promise<void> {
+  const seq = ++treeSeq;
+  const T = {
+    path,
+    files: [] as FileEntry[],
+    total: 0,
+    loading: true,
+    note: '',
+    sel: S.tree?.path === path ? S.tree.sel : null,
+  };
+  S.tree = T;
+  render();
+  try {
+    const a = await req('repo.tree', { path }, 60_000);
+    if (S.tree !== T || seq !== treeSeq) return;
+    T.files = a.files.map((p: string) => ({ path: p, code: '', added: null, deleted: null }));
+    T.total = a.total;
+  } catch (e) {
+    if (S.tree === T) T.note = msg(e);
+  }
+  T.loading = false;
+  if (S.tree === T) render();
+}
+
+/** Opens a file in the central editor (a copy when the repo is outside the active workspace). */
+async function viewFile(repo: RepoStatus, file: string): Promise<void> {
+  if (S.tree) S.tree.sel = file;
+  render();
+  const r = await call(t('lblOpenFile'), 'file.open', { repoPath: repo.path, file });
+  if (r) {
+    S.note = r.opened ? '' : openFailure(r.reason, repo.path);
+    render();
+  }
 }
 
 /** Carica (o ricarica) il grafo; `limit` commit dalla cima. Mantiene la selezione se il commit c'è ancora. */
@@ -496,7 +550,7 @@ async function openFile(repo: RepoStatus, f: ChangedFile): Promise<void> {
     file: f.path,
   });
   if (r) {
-    S.note = r.opened ? '' : t('reasonNoWorkspace', { path: repo.path });
+    S.note = r.opened ? '' : openFailure(r.reason, repo.path);
     render();
   }
 }
@@ -1169,14 +1223,15 @@ function fileRow(
       h('span', { class: 'fname' }, f.path.slice(i + 1)),
       statNum(f.added, 'add', '+'),
       statNum(f.deleted, 'del', '-'),
-      h(
-        'span',
-        {
-          class: `code ${cls}`,
-          title: STATUS_KEY[f.code] ? t(STATUS_KEY[f.code]) : f.code,
-        },
-        f.code,
-      ),
+      f.code &&
+        h(
+          'span',
+          {
+            class: `code ${cls}`,
+            title: STATUS_KEY[f.code] ? t(STATUS_KEY[f.code]) : f.code,
+          },
+          f.code,
+        ),
     ),
     desc && h('div', { class: 'desc' }, desc),
   );
@@ -1315,11 +1370,130 @@ function splitter(list: HTMLElement, detail: HTMLElement): HTMLElement {
   return bar;
 }
 
+/** Rows shown at most in a flat list or a filter result: the panel stays fast on big repos. */
+const MAX_FLAT = 500;
+
+/** Folders closed by default and filled only when opened: a repo can have thousands of files. */
+function lazyTree(
+  node: TreeNode<FileEntry>,
+  scope: string,
+  row: (f: FileEntry) => HTMLElement,
+  prefix = '',
+): Node[] {
+  const out: Node[] = [];
+  for (const d of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+    let cur = d;
+    let name = d.name;
+    while (cur.files.length === 0 && cur.dirs.size === 1) {
+      cur = [...cur.dirs.values()][0];
+      name += '/' + cur.name;
+    }
+    const path = `${prefix}${name}/`;
+    const key = `f:${scope}:${path}`;
+    const body = h('div', { class: 'tree' });
+    const fill = () => {
+      if (!body.hasChildNodes()) body.append(...lazyTree(cur, scope, row, path));
+    };
+    // In `S.closed` = toggled from the default, which is closed here: so it means open.
+    const open = S.closed.has(key);
+    if (open) fill();
+    const det = h(
+      'details',
+      { open },
+      h(
+        'summary',
+        {},
+        h('span', { class: 'stitle' }, name),
+        h('span', { class: 'cnt' }, String(countFiles(cur))),
+      ),
+      body,
+    );
+    det.addEventListener('toggle', () => {
+      if (det.open) {
+        fill();
+        S.closed.add(key);
+      } else S.closed.delete(key);
+      saveView();
+    });
+    out.push(det);
+  }
+  out.push(...node.files.map(row));
+  return out;
+}
+
+function filesListing(
+  repo: RepoStatus,
+  T: NonNullable<typeof S.tree>,
+): HTMLElement {
+  const row = (f: FileEntry, tree: boolean) =>
+    fileRow(f, tree, f.path === T.sel, () => void viewFile(repo, f.path));
+  const q = S.treeFilter.trim().toLowerCase();
+  const flat = q ? T.files.filter((f) => f.path.toLowerCase().includes(q)) : T.files;
+  if (q || S.fileView === 'flat') {
+    if (flat.length === 0)
+      return h('div', { class: 'muted' }, t(q ? 'noFileMatch' : 'noFiles'));
+    const shown = flat.slice(0, MAX_FLAT);
+    return h(
+      'div',
+      { class: 'stack' },
+      shown.length < flat.length &&
+        h('div', { class: 'muted' }, t('flatCapped', { n: shown.length, total: flat.length })),
+      h('div', { class: 'list' }, ...shown.map((f) => row(f, false))),
+    );
+  }
+  if (T.files.length === 0) return h('div', { class: 'muted' }, t('noFiles'));
+  return h(
+    'div',
+    { class: 'list' },
+    ...lazyTree(buildTree(T.files), repo.path, (f) => row(f, true)),
+  );
+}
+
+function viewFiles(repo: RepoStatus): HTMLElement {
+  const T = S.tree;
+  const root = h('div', { class: 'stack' });
+  if (!T || T.path !== repo.path) {
+    root.append(h('div', { class: 'muted' }, t('loading')));
+    return root;
+  }
+  const listBox = h('div', {});
+  const fill = () =>
+    listBox.replaceChildren(
+      T.loading && !T.files.length
+        ? h('div', { class: 'muted' }, t('loading'))
+        : filesListing(repo, T),
+    );
+  const box = h('input', {
+    type: 'search',
+    class: 'filter',
+    placeholder: t('filterFiles'),
+    'aria-label': t('filterFiles'),
+    oninput: (e: Event) => {
+      S.treeFilter = (e.target as HTMLInputElement).value;
+      fill(); // only the list: a full render would steal the caret
+    },
+  });
+  box.value = S.treeFilter;
+  root.append(
+    h('div', { class: 'row between' }, box, fileViewToggle()),
+    h('div', { class: 'muted' }, t('filesNote')),
+  );
+  if (T.note) root.append(h('div', { class: 'note warn' }, T.note));
+  fill();
+  root.append(listBox);
+  if (T.total > T.files.length)
+    root.append(
+      h('div', { class: 'muted' }, t('treeCapped', { n: T.files.length, total: T.total })),
+    );
+  return root;
+}
+
 function viewDetail(): HTMLElement {
   const repo = selectedRepo();
   if (!repo) return h('div', { class: 'muted' }, t('pickRepo'));
   const tabs: [Tab, string][] = [
     ['changes', t('tabChanges')],
+    ['files', t('tabFiles')],
     ['branches', t('tabBranches')],
     ['graph', t('tabGraph')],
   ];
@@ -1344,6 +1518,7 @@ function viewDetail(): HTMLElement {
               S.tab = id;
               void orca.storage.set('tab', id);
               if (id === 'graph' && !S.graph) void loadGraph(repo.path);
+              if (id === 'files' && S.tree?.path !== repo.path) void loadTree(repo.path);
               render();
             },
           },
@@ -1353,7 +1528,9 @@ function viewDetail(): HTMLElement {
     ),
     S.tab === 'changes'
       ? viewChanges(repo)
-      : S.tab === 'branches'
+      : S.tab === 'files'
+        ? viewFiles(repo)
+        : S.tab === 'branches'
         ? viewBranches(repo)
         : viewGraph(repo),
   );
@@ -1391,6 +1568,8 @@ let restoreScroll: number | null = null;
 function render(): void {
   hideTip();
   const scroll = app.scrollTop;
+  // The filter box is rebuilt below: if it had the focus, give it back (typing must not stop).
+  const refocus = !!(document.activeElement as HTMLElement | null)?.matches?.('input.filter');
   applyColorScheme();
   const parts: Child[] = [
     S.root &&
@@ -1452,6 +1631,13 @@ function render(): void {
   ];
   app.replaceChildren(...parts.filter((c): c is Node => !!c));
   app.scrollTop = scroll;
+  if (refocus) {
+    const box = app.querySelector<HTMLInputElement>('input.filter');
+    if (box) {
+      box.focus({ preventScroll: true });
+      box.setSelectionRange(box.value.length, box.value.length);
+    }
+  }
   // Ripristino dello scroll salvato: il contenuto cresce man mano che arrivano i file, quindi si riapplica finché non ha finito.
   if (restoreScroll !== null) {
     app.scrollTop = restoreScroll;
@@ -1568,6 +1754,8 @@ details[open] > summary::before { transform:rotate(90deg) }
 .tree { margin-left:10px; padding-left:6px; border-left:1px solid var(--line) }
 .cmsg { margin:0; white-space:pre-wrap; font:12px ui-monospace,monospace; opacity:.9 }
 .histlist { max-height:30vh; overflow:auto }
+.filter { flex:1; min-width:0; font:inherit; font-size:12px; padding:3px 8px; border-radius:6px; color:inherit; background:transparent; border:1px solid var(--line) }
+.filter:focus { outline:1px solid var(--c-info); outline-offset:-1px }
 `;
 document.head.append(h('style', {}, STYLE));
 
@@ -1575,7 +1763,12 @@ document.head.append(h('style', {}, STYLE));
 void (async () => {
   S.onlyDirty = (await orca.storage.get('onlyDirty')) === true;
   const savedTab = await orca.storage.get('tab');
-  if (savedTab === 'changes' || savedTab === 'branches' || savedTab === 'graph')
+  if (
+    savedTab === 'changes' ||
+    savedTab === 'files' ||
+    savedTab === 'branches' ||
+    savedTab === 'graph'
+  )
     S.tab = savedTab;
   S.graphRemotes = (await orca.storage.get('graphRemotes')) !== false;
   S.fileView = (await orca.storage.get('fileView')) === 'flat' ? 'flat' : 'tree';

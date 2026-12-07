@@ -25,7 +25,12 @@ export interface FetchResult {
 }
 
 /** Motivo per cui un'apertura nel workspace non è riuscita (il pannello lo traduce). */
-export type OpenFailure = 'no-workspace' | 'git-not-dir' | 'preview-dir-unsafe';
+export type OpenFailure =
+  | 'no-workspace'
+  | 'git-not-dir'
+  | 'preview-dir-unsafe'
+  | 'not-file'
+  | 'too-large';
 
 export type FileGroup = 'staged' | 'unstaged' | 'untracked' | 'conflict';
 
@@ -87,9 +92,18 @@ declare module 'orca' {
       input: { path: string };
       output: { files: ChangedFile[]; total: number };
     };
+    /**
+     * Opens a repo file in the central editor. A repo outside the active workspace opens as a
+     * copy under `.orca-overview/files/<repo>/` of the active workspace, so the user stays there.
+     */
     'file.open': {
       input: { repoPath: string; file: string };
-      output: { opened: boolean };
+      output: { opened: boolean; reason?: OpenFailure };
+    };
+    /** Every tracked file plus new files that are not ignored (`git ls-files`), sorted. */
+    'repo.tree': {
+      input: { path: string };
+      output: { files: string[]; total: number };
     };
     /** Scrive su .git (refs remoti): solo su azione esplicita dell'utente. Un repo per richiesta. */
     'repo.fetch': {
