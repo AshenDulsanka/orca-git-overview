@@ -1041,8 +1041,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { root, source } = await resolveRoot(orca);
     const names = await repoNames(root);
     known.clear();
-    for (const n of names) known.set(join(root, n), n);
-    return { root, source, names };
+    const repos = names.map((name) => ({ name, path: join(root, name) }));
+    for (const r of repos) known.set(r.path, r.name);
+    return { root, source, repos };
   });
 
   orca.panels.handle('repos.list', async () => {

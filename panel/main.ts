@@ -287,11 +287,9 @@ let emptyRetries = 0;
 const listCache = new Map<string, RepoStatus[]>();
 let switchSeq = 0;
 
-const SEP = String.fromCharCode(92); // backslash
-
-const placeholder = (root: string, name: string): RepoStatus => ({
+const placeholder = (name: string, path: string): RepoStatus => ({
   name,
-  path: [root, ...name.split('/')].join(root.includes(SEP) ? SEP : '/'),
+  path,
   branch: '',
   detached: false,
   upstream: null,
@@ -319,7 +317,7 @@ async function switchRoot(): Promise<void> {
       S.root = n.root;
       S.source = n.source;
       S.failure = null;
-      S.repos = n.names.map((name) => seen.get(name) ?? placeholder(n.root, name));
+      S.repos = n.repos.map((r) => seen.get(r.name) ?? placeholder(r.name, r.path));
       if (S.selected && !S.repos.some((r) => r.path === S.selected)) resetDetail(null);
       render();
     }
@@ -331,7 +329,10 @@ async function switchRoot(): Promise<void> {
 
 async function refreshOnce(): Promise<void> {
   try {
+    const seq = switchSeq;
     const a = await req('repos.list');
+    // The workspace changed meanwhile: this answer is for the old one, and a fresh refresh follows.
+    if (seq !== switchSeq) return;
     // Right after a reload Orca may not know the active workspace yet: try again a few times.
     if (!a.root && emptyRetries < 5) {
       emptyRetries++;

@@ -99,7 +99,7 @@ export interface GraphCommit extends Commit {
 declare module 'orca' {
   interface PluginRequests {
     /** The scanned folder and its repo names only (no git): answers in milliseconds. */
-    'repos.names': { output: { root: string; source: string; names: string[] } };
+    'repos.names': { output: { root: string; source: string; repos: { name: string; path: string }[] } };
     'repos.list': {
       output: { root: string; source: string; repos: RepoStatus[]; tookMs: number };
     };
