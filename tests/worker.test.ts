@@ -298,7 +298,7 @@ test('parseGrep: spans from git colour markers, LF in a path, CRLF, long lines c
   assert.equal((big.cut ?? 0) + a, 1000);
 });
 
-test('parseGrep: real git grep output with the plugin colours, despite other colours in git config', () => {
+test('parseGrep: real git grep output with the plugin flags, despite other colours and grep.column in git config', () => {
   const root = mkdtempSync(join(tmpdir(), 'git-overview-grep-'));
   try {
     sh(root, 'init', '-q');
@@ -306,8 +306,8 @@ test('parseGrep: real git grep output with the plugin colours, despite other col
     sh(root, 'add', 'a.txt');
     const out = execFileSync(
       'git',
-      ['-c', 'color.grep.filename=magenta', '-c', 'color.grep.lineNumber=green', ...GREP_COLORS,
-        'grep', '--color=always', '-z', '-n', '-I', '-i', '-F', '-e', 'foo', '--'],
+      ['-c', 'color.grep.filename=magenta', '-c', 'color.grep.lineNumber=green', '-c', 'grep.column=true',
+        ...GREP_COLORS, 'grep', '--color=always', '--no-column', '-z', '-n', '-I', '-i', '-F', '-e', 'foo', '--'],
       { cwd: root, encoding: 'utf8' },
     );
     const hits = parseGrep(out);

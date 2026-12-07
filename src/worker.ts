@@ -1120,6 +1120,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...GREP_COLORS,
       'grep',
       '--color=always', // segna ogni corrispondenza: il pannello non riesegue la regex
+      '--no-column', // grep.column=true nel config aggiungerebbe un campo che il parser non si aspetta
       '-z',
       '-n',
       '-I', // niente file binari
