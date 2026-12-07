@@ -131,6 +131,11 @@ npm install && npm run typecheck
   with match case, whole word and regex options. Results are grouped by file with the match
   highlighted; clicking one opens the file at that line (through the `orca` CLI's `file open --line`;
   without the CLI the file opens at the top). At most 2000 results, 100 per file.
+- **Live refresh**: while a repo is open, the worker watches its folder (recursive `fs.watch`) and the
+  panel long-polls it, so Changes, Files, Graph, Search and the branch status update within a moment of
+  a file being added, removed or edited, or a commit, checkout or fetch. Git's object store, the
+  plugin's previews and `node_modules` are ignored. Where folders cannot be watched, it checks every
+  10 seconds instead.
 - Dropdowns are drawn by the panel with Orca's theme colours (the native select was unreadable in dark
   themes).
 
