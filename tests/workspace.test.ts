@@ -70,3 +70,15 @@ test('pickWorkspace: /ab non è dentro /a', () => {
   const list = [ws('develop', '/a'), ws('develop', '/ab')];
   assert.deepEqual(pickWorkspace(list, ctx, ['/ab/x']), { kind: 'found', ws: list[1] });
 });
+
+test('pickWorkspace: workspaceId picks the exact workspace among many `main` on `main`', () => {
+  const list = [
+    { id: 'a', name: 'main', path: 'E:/dev/spaceylon/ashen-home', branch: 'main' },
+    { id: 'p', name: 'main', path: 'E:/dev/personal/personal-home', branch: 'main' },
+    { id: 'm', name: 'main', path: 'E:/dev/spaceylon/mark85', branch: 'main' },
+  ];
+  const c = { displayName: 'main', branch: 'main', workspaceId: 'p' };
+  assert.deepEqual(pickWorkspace(list, c, []), { kind: 'found', ws: list[1] });
+  // Unknown id (older or other host): falls back to name and branch, here ambiguous.
+  assert.equal(pickWorkspace(list, { ...c, workspaceId: 'x' }, []).kind, 'ambiguous');
+});

@@ -255,6 +255,7 @@ async function terminalPaths(terminals: { id: string }[]): Promise<string[]> {
 /** Riconosce il workspace attivo (nome + branch, poi terminali per gli omonimi). */
 async function pickActive(orca: OrcaWorkerApi): Promise<WsPick<Ws>> {
   const ctx = (await orca.host.call('workspace.readContext', {})) as {
+    workspaceId?: string;
     displayName: string;
     branch: string;
     terminals: { id: string }[];
