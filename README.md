@@ -1,5 +1,11 @@
 # Git Overview
 
+> Fork of [gino8080/orca-git-overview](https://github.com/gino8080/orca-git-overview) for a "home repo"
+> layout: one home repo sits next to many project repos, some grouped in area folders
+> (`personal/personal-home`, `personal/accessarche/order-mate`, ...). From the home repo's workspace
+> the panel lists every repo in that folder tree, and you can browse and read their files and diffs
+> without switching workspace. See [Changes in this fork](#changes-in-this-fork).
+
 Orca's Source Control shows one repository at a time. If your project is a folder with several
 repositories and no common `.git` (for example `project/api`, `project/web`, `project/docs`), you
 end up opening each one to find out which has pending work, which is behind its remote and which
@@ -30,6 +36,7 @@ stage, commit or discard anything.
 ## Features
 
 - **Repositories**: branch, ahead/behind, staged / modified / untracked / conflict counts, stash, last commit. Optional "only dirty" filter.
+- **Files**: every file of the repo (tracked plus new, not ignored), as a tree whose folders load when opened, or a list you can filter by path. Clicking a file opens it in a central tab.
 - **Changes**: file list (flat or tree) with status letters and +/- line counts. Clicking a file opens its diff in a central tab.
 - **Diff**: side-by-side diff in an editor tab named after the file (`<file name>.gitdiff`, reused when you reopen the same file), for working-tree changes, commits and file history. A native Orca diff is available too.
 - **File history**: commits that touched a file, following renames.
@@ -46,15 +53,33 @@ Everything is read-only except the explicit **Switch** and **Fetch** actions.
 
 ## How repositories are found
 
-The plugin looks at the active workspace: if its folder contains git repositories as direct children,
-those are listed; if the workspace is itself a repository, its siblings are listed. Otherwise it falls
-back to the **Container folder** setting.
+The plugin looks at the active workspace: if the workspace is itself a repository, every repository in
+its parent folder is listed; otherwise, if its folder contains repositories, those are listed. Otherwise
+it falls back to the **Container folder** setting.
+
+Repositories are searched up to three folder levels deep (`api`, `clients/web`, `area/group/repo`),
+never inside another repository, never in hidden folders, `node_modules`, `vendor`, `dist` or `build`,
+and never through links (junctions or symlinks). Linked worktrees (`.git` is a file) are not listed.
+
+### Repos outside the active workspace
+
+A repo listed from a home repo's parent folder is usually not inside the active workspace. Its files and
+diffs then open in the **active** workspace, so you never switch workspace and the repo needs no Orca
+workspace of its own:
+
+- diffs are written to `.orca-overview/<file>.gitdiff` of the active workspace;
+- files are copied to `.orca-overview/files/<repo>/<path>` of the active workspace and opened there.
+  Editing the copy never changes the repo; reopening the file refreshes the copy. Files over 5 MB are
+  not opened.
+
+`.orca-overview/` is added to the active repo's `.git/info/exclude`, as it already is for the repos
+themselves. The native Orca diff is skipped for these repos, because it would switch workspace.
 
 ## Settings
 
 | Key | Meaning |
 | --- | --- |
-| `rootDir` | Absolute path of a folder whose children are git repositories (fallback only). |
+| `rootDir` | Absolute path of a folder that holds git repositories, searched three levels deep (fallback only). |
 | `language` | Interface language: `auto` (system language), `en` or `it`. |
 | `refreshSeconds` | Automatic refresh interval; `0` = manual. |
 
@@ -86,6 +111,13 @@ npm install && npm run typecheck
 - Interface languages: English and Italian (`shared/i18n.ts`). Orca has no translation API for plugins, so a language change needs a panel reload.
 - Workspaces with the same name and branch are ambiguous when mapping the active workspace to a folder.
 - Diffs larger than 400 KB are truncated.
+
+## Changes in this fork
+
+- The active workspace is found even when Orca reports its branch as `refs/heads/<name>`, or when the
+  workspace name differs from its folder name (the upstream version then listed no repos at all).
+- Repos are searched three levels deep from a home repo's parent folder.
+- New **Files** tab, and files and diffs of repos outside the active workspace open in it.
 
 ## License
 

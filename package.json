@@ -1,7 +1,7 @@
 {
   "name": "orca-git-overview",
   "private": true,
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "Orca plugin: one panel with the git status of every independent repo (own .git, no shared parent) in the active workspace folder.",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
