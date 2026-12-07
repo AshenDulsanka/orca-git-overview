@@ -60,6 +60,16 @@ export interface Branch {
   at: number | null;
 }
 
+/** One matching line of a repo search. `at` = index of the first match in `text`. */
+export interface SearchHit {
+  path: string;
+  line: number;
+  at: number;
+  text: string;
+  /** Characters cut from the start of a long line. */
+  cut?: number;
+}
+
 export interface Commit {
   hash: string;
   author: string;
@@ -98,8 +108,16 @@ declare module 'orca' {
      * copy under `.orca-overview/files/<repo>/` of the active workspace, so the user stays there.
      */
     'file.open': {
-      input: { repoPath: string; file: string };
+      input: { repoPath: string; file: string; line?: number };
       output: { opened: boolean; reason?: OpenFailure };
+    };
+    /**
+     * `git grep` in the repo: tracked and new non-ignored files, text only. Case-insensitive unless
+     * `matchCase`; `regex` = extended regex, else a fixed string; `word` = whole words only.
+     */
+    'repo.search': {
+      input: { path: string; query: string; matchCase: boolean; regex: boolean; word: boolean };
+      output: { hits: SearchHit[]; truncated: boolean; error?: string };
     };
     /** Every tracked file plus new files that are not ignored (`git ls-files`), sorted. */
     'repo.tree': {

@@ -32,6 +32,7 @@ import type {
   GraphRef,
   OpenFailure,
   RepoStatus,
+  SearchHit,
 } from './protocol';
 
 const run = promisify(execFile);
@@ -743,6 +744,38 @@ export async function realInside(dir: string, rel: string): Promise<string | nul
 
 const MAX_ICON_BYTES = 256 << 10;
 
+/** Search limits: the panel stays responsive on big repos. */
+const MAX_QUERY = 500;
+const MAX_HITS = 2000;
+const MAX_HITS_PER_FILE = 100;
+const MAX_LINE = 400;
+
+/**
+ * Output of `git grep -z -n --column`: `path\0line\0column\0text` per line. `col` is the 1-based
+ * byte column of the first match. Long lines are cut around the match (`cut` = chars removed
+ * before `text`), so the panel can still place the highlight.
+ */
+export function parseGrep(out: string): SearchHit[] {
+  const hits: SearchHit[] = [];
+  for (const rec of out.split('\n')) {
+    if (!rec) continue;
+    const [path, ln, col, ...rest] = rec.split('\0');
+    const line = Number(ln);
+    const column = Number(col);
+    if (!path || !Number.isInteger(line) || !Number.isInteger(column)) continue;
+    let text = rest.join('\0').replace(/\r$/, ''); // file con fine riga CRLF
+    // byte -> carattere: la colonna di git conta i byte UTF-8.
+    const at = Buffer.from(text, 'utf8').subarray(0, Math.max(0, column - 1)).toString('utf8').length;
+    let cut = 0;
+    if (text.length > MAX_LINE) {
+      cut = Math.max(0, at - 80);
+      text = text.slice(cut, cut + MAX_LINE);
+    }
+    hits.push({ path, line, at: at - cut, text, ...(cut ? { cut } : {}) });
+  }
+  return hits;
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   /** Traduttore nella lingua scelta nel setting `language` (auto = lingua del sistema). */
   const translator = async (): Promise<Translate> =>
@@ -972,16 +1005,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function openRepoFile(
     repoPath: string,
     file: string,
+    line?: number,
   ): Promise<{ opened: boolean; reason?: OpenFailure }> {
     assertRel(file);
     const spot = await spotFor(repoPath);
     if (!spot) return { opened: false, reason: 'no-workspace' };
     if (!spot.outside) {
-      await orca.host.call('workspace.open', { workspaceId: spot.ws.id });
-      await orca.host.call('editor.open', {
-        workspaceId: spot.ws.id,
-        path: inWorkspace(spot, file),
-      });
+      await openInEditor(spot.ws, inWorkspace(spot, file), line);
       return { opened: true };
     }
     // Repo non fidato: il file (o una sua cartella) può essere un link che esce dal repo.
@@ -999,12 +1029,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     const old = await lstat(target).catch(() => null);
     if (old && !old.isFile()) return { opened: false, reason: 'preview-dir-unsafe' };
     await writeAtomic(target, await readFile(src));
-    await orca.host.call('workspace.open', { workspaceId: spot.ws.id });
-    await orca.host.call('editor.open', {
-      workspaceId: spot.ws.id,
-      path: inWorkspace(spot, `${PREVIEW_DIR}/${parts.join('/')}`),
-    });
+    await openInEditor(spot.ws, inWorkspace(spot, `${PREVIEW_DIR}/${parts.join('/')}`), line);
     return { opened: true };
+  }
+
+  /**
+   * Opens `rel` (relative to the workspace) in the central editor. With `line`, through the `orca`
+   * CLI, which can place the cursor (the plugin API's `editor.open` cannot); else, or if the CLI
+   * is missing or fails, through `editor.open` at the top of the file.
+   */
+  async function openInEditor(ws: Ws, rel: string, line?: number): Promise<void> {
+    await orca.host.call('workspace.open', { workspaceId: ws.id });
+    const at = Number.isInteger(line) && (line as number) > 0 ? (line as number) : 0;
+    if (at) {
+      const bin = await orcaBin();
+      if (bin) {
+        try {
+          const { stdout } = await run(
+            bin,
+            ['file', 'open', '--path', join(ws.path, rel), '--line', String(at), '--worktree', `path:${ws.path}`, '--focus', '--json'],
+            { timeout: 15_000 },
+          );
+          if (JSON.parse(stdout).ok !== false) return;
+        } catch {
+          /* CLI assente o vecchio: si apre senza riga */
+        }
+      }
+    }
+    await orca.host.call('editor.open', { workspaceId: ws.id, path: rel });
   }
 
   /** File temporaneo + rename: sostituisce la voce invece di seguire un eventuale symlink. */
@@ -1019,9 +1071,49 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('file.open', async ({ repoPath, file }) => {
+  orca.panels.handle('file.open', async ({ repoPath, file, line }) => {
     await assertRepo(repoPath);
-    return openRepoFile(repoPath, file);
+    return openRepoFile(repoPath, file, line);
+  });
+
+  orca.panels.handle('repo.search', async ({ path, query, matchCase, regex, word }) => {
+    await assertRepo(path);
+    if (typeof query !== 'string' || !query || query.length > MAX_QUERY || query.includes('\0'))
+      return { hits: [], truncated: false, error: 'invalid query' };
+    const args = [
+      '-c',
+      'core.quotepath=false',
+      'grep',
+      '-z',
+      '-n',
+      '--column',
+      '-I', // niente file binari
+      '--untracked', // anche i file nuovi non ignorati, come l'albero Files
+      `--max-count=${MAX_HITS_PER_FILE}`,
+      ...(matchCase ? [] : ['-i']),
+      ...(word ? ['-w'] : []),
+      regex ? '-E' : '-F',
+      '-e',
+      query,
+      '--',
+    ];
+    let out = '';
+    let truncated = false;
+    try {
+      out = await git(path, args, 20_000);
+    } catch (e) {
+      const err = e as { code?: unknown; stdout?: string; stderr?: string; killed?: boolean; message?: string };
+      if (err.code === 1 && !err.stdout) return { hits: [], truncated: false }; // nessun risultato
+      if (err.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || err.killed) {
+        out = err.stdout ?? '';
+        truncated = true;
+      } else return { hits: [], truncated: false, error: gitErrorLine(err.stderr || err.message || '') };
+    }
+    const all = parseGrep(out);
+    return {
+      hits: all.slice(0, MAX_HITS),
+      truncated: truncated || all.length > MAX_HITS,
+    };
   });
 
   const MAX_TREE = 20_000;

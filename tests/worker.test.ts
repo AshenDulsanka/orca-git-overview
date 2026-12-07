@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   findRepos,
+  parseGrep,
   ensureIgnored,
   outsidePath,
   assertHash,
@@ -263,4 +264,26 @@ test('outsidePath: keyed by repo and full path, so the same file name in two rep
   assert.notDeepEqual(a, b);
   assert.notDeepEqual(a, c);
   assert.deepEqual(outsidePath('files', 'r', 'a/b.md'), ['files', 'r', 'a', 'b.md']);
+});
+
+test('parseGrep: path, line, match index in characters (UTF-8 columns), CRLF, long lines cut', () => {
+  const NUL = String.fromCharCode(0);
+  const rec = (...f: (string | number)[]) => f.join(NUL);
+  const out = [
+    rec('src/a.ts', 12, 7, 'const foo = 1;'),
+    rec('docs/é.md', 3, 7, 'é é foo\r'),
+    rec('big.min.js', 1, 1001, `${'x'.repeat(1000)}foo${'y'.repeat(1000)}`),
+    'bad line without fields',
+    '',
+  ].join('\n');
+  const hits = parseGrep(out);
+  assert.equal(hits.length, 3);
+  assert.deepEqual(hits[0], { path: 'src/a.ts', line: 12, at: 6, text: 'const foo = 1;' });
+  // "é é " is 6 bytes but 4 characters: byte column 7 is character index 4 ("foo").
+  assert.equal(hits[1].text, 'é é foo');
+  assert.equal(hits[1].at, 4);
+  const big = hits[2];
+  assert.ok(big.text.length <= 400);
+  assert.equal(big.text.slice(big.at, big.at + 3), 'foo');
+  assert.equal((big.cut ?? 0) + big.at, 1000);
 });
