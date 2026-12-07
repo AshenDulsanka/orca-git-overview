@@ -42,6 +42,30 @@ test('pickWorkspace: omonimi senza terminali = ambiguo', () => {
   });
 });
 
+test('pickWorkspace: branch spelled refs/heads/main still matches main', () => {
+  const list = [ws('personal-home', 'E:/dev/personal/personal-home', 'refs/heads/main')];
+  assert.deepEqual(
+    pickWorkspace(list, { displayName: 'personal-home', branch: 'main' }, []),
+    { kind: 'found', ws: list[0] },
+  );
+});
+
+test('pickWorkspace: a different branch does not hide the only workspace with that name', () => {
+  const list = [ws('personal-home', '/p/personal-home', null), ws('other', '/p/o', 'main')];
+  assert.deepEqual(
+    pickWorkspace(list, { displayName: 'personal-home', branch: 'main' }, []),
+    { kind: 'found', ws: list[0] },
+  );
+});
+
+test('pickWorkspace: falls back to the folder name when the display name differs', () => {
+  const list = [ws('Personal Home', 'E:\\dev\\personal\\personal-home', 'main')];
+  assert.deepEqual(
+    pickWorkspace(list, { displayName: 'personal-home', branch: 'main' }, []),
+    { kind: 'found', ws: list[0] },
+  );
+});
+
 test('pickWorkspace: /ab non è dentro /a', () => {
   const list = [ws('develop', '/a'), ws('develop', '/ab')];
   assert.deepEqual(pickWorkspace(list, ctx, ['/ab/x']), { kind: 'found', ws: list[1] });
