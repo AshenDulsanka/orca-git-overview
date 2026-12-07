@@ -71,6 +71,7 @@ const en = {
   treeCapped: 'Showing the first {n} of {total} files',
   reasonNotFile: 'Not a file (deleted, or a folder)',
   reasonTooLarge: 'File too large to open here (over 5 MB)',
+  reasonNotIgnored: 'Git would not ignore .orca-overview in this workspace: nothing written',
   // modifiche
   groupConflicts: 'Conflicts',
   groupStaged: 'Staged',
@@ -196,6 +197,7 @@ const it: Record<Key, string> = {
   treeCapped: 'Mostrati i primi {n} file su {total}',
   reasonNotFile: 'Non è un file (cancellato, o una cartella)',
   reasonTooLarge: 'File troppo grande da aprire qui (oltre 5 MB)',
+  reasonNotIgnored: 'Git non ignorerebbe .orca-overview in questo workspace: niente scritto',
   groupConflicts: 'Conflitti',
   groupStaged: 'Staged',
   groupChanges: 'Modifiche',

@@ -30,7 +30,8 @@ export type OpenFailure =
   | 'git-not-dir'
   | 'preview-dir-unsafe'
   | 'not-file'
-  | 'too-large';
+  | 'too-large'
+  | 'not-ignored';
 
 export type FileGroup = 'staged' | 'unstaged' | 'untracked' | 'conflict';
 

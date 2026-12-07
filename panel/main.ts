@@ -138,7 +138,9 @@ const openFailure = (reason: string | undefined, path: string): string =>
           ? t('reasonNotFile')
           : reason === 'too-large'
             ? t('reasonTooLarge')
-            : t('diffNotOpened');
+            : reason === 'not-ignored'
+              ? t('reasonNotIgnored')
+              : t('diffNotOpened');
 
 /** `source` di repos.list: `workspace:NOME`, `parent:NOME` (workspace = singolo repo) oppure `setting`. */
 const sourceLabel = (s: string): string =>
@@ -269,6 +271,9 @@ async function refreshOnce(): Promise<void> {
     else if (S.selected) {
       void loadFiles(S.selected);
       if (S.tab === 'graph' && S.graph) void loadGraph(S.selected, S.graph.limit);
+      // Files: reload while shown; otherwise drop it so the next visit loads it fresh.
+      if (S.tab === 'files') void loadTree(S.selected);
+      else S.tree = null;
     }
   } catch (e) {
     S.failure = msg(e);
@@ -350,13 +355,15 @@ let treeSeq = 0;
 /** Loads the Files tab: every file of the repo. Keeps the selected file when reloading the same repo. */
 async function loadTree(path: string): Promise<void> {
   const seq = ++treeSeq;
+  // Same repo: keep showing the old list until the new one arrives (no flash of "Loading").
+  const prev = S.tree?.path === path ? S.tree : null;
   const T = {
     path,
-    files: [] as FileEntry[],
-    total: 0,
+    files: prev?.files ?? ([] as FileEntry[]),
+    total: prev?.total ?? 0,
     loading: true,
     note: '',
-    sel: S.tree?.path === path ? S.tree.sel : null,
+    sel: prev?.sel ?? null,
   };
   S.tree = T;
   render();
@@ -1518,7 +1525,7 @@ function viewDetail(): HTMLElement {
               S.tab = id;
               void orca.storage.set('tab', id);
               if (id === 'graph' && !S.graph) void loadGraph(repo.path);
-              if (id === 'files' && S.tree?.path !== repo.path) void loadTree(repo.path);
+              if (id === 'files') void loadTree(repo.path); // never reuse a stale tree
               render();
             },
           },

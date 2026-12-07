@@ -67,13 +67,15 @@ A repo listed from a home repo's parent folder is usually not inside the active 
 diffs then open in the **active** workspace, so you never switch workspace and the repo needs no Orca
 workspace of its own:
 
-- diffs are written to `.orca-overview/<file>.gitdiff` of the active workspace;
+- diffs are written to `.orca-overview/diffs/<repo>/<path>.gitdiff` of the active workspace (keyed by
+  repo and full path, so the same file name in two repos never shares a tab; the 20 newest are kept);
 - files are copied to `.orca-overview/files/<repo>/<path>` of the active workspace and opened there.
   Editing the copy never changes the repo; reopening the file refreshes the copy. Files over 5 MB are
   not opened.
 
-`.orca-overview/` is added to the active repo's `.git/info/exclude`, as it already is for the repos
-themselves. The native Orca diff is skipped for these repos, because it would switch workspace.
+`.orca-overview/` is added to git's local exclude file of the repo that holds the folder (for a linked
+worktree, the main repo's `info/exclude`), and git is asked to confirm it is ignored before anything is
+written; if it is not, nothing is written. The native Orca diff is skipped for these repos, because it would switch workspace.
 
 ## Settings
 
