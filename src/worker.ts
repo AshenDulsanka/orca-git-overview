@@ -11,12 +11,14 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { OrcaWorkerApi } from 'orca/worker';
 import type { DiffPayload } from '../shared/diff';
 import { createLimiter, unquoteC } from '../shared/gitutil';
 import { makeT, resolveLang, type Translate } from '../shared/i18n';
+import { iconIds, normalizeIconTheme, type IconTheme } from '../shared/icons';
 import { statusBarState, summarize } from '../shared/summary';
 import { pickWorkspace, type WsPick } from '../shared/workspace';
 import type {
@@ -657,6 +659,90 @@ export async function ensureIgnored(base: string): Promise<boolean> {
   }
 }
 
+
+/** Orca's plugin folder on this machine (installed plugins live in `<key>/<content hash>/`). */
+export function orcaPluginsDir(
+  platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir(),
+): string {
+  if (platform === 'win32')
+    return join(env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'orca', 'plugins');
+  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'orca', 'plugins');
+  return join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'orca', 'plugins');
+}
+
+export interface FoundIconThemes {
+  dir: string;
+  dark: IconTheme;
+  light: IconTheme;
+}
+
+/**
+ * The installed icon theme to draw file icons with: Material Icons when installed, otherwise the
+ * first icon theme found. Its `-light` variant, when there is one, is used on light themes.
+ */
+export async function findIconThemes(root = orcaPluginsDir()): Promise<FoundIconThemes | null> {
+  const lock = JSON.parse(await readFile(join(root, 'plugins.lock.json'), 'utf8').catch(() => '{}'));
+  const entries = Object.entries((lock?.plugins ?? {}) as Record<string, { contentHash?: unknown }>);
+  type Candidate = { dir: string; themes: { id: string; path: string }[] };
+  const found: Candidate[] = [];
+  for (const [key, entry] of entries) {
+    if (typeof entry?.contentHash !== 'string' || !/^[0-9a-f]{16,128}$/i.test(entry.contentHash))
+      continue;
+    if (key.includes('/') || key.includes('\\') || key.startsWith('.')) continue;
+    const dir = join(root, key, entry.contentHash);
+    const manifest = JSON.parse(
+      await readFile(join(dir, 'orca-plugin.json'), 'utf8').catch(() => '{}'),
+    );
+    const themes = (manifest?.contributes?.iconThemes ?? []) as { id?: unknown; path?: unknown }[];
+    const ok = themes.filter(
+      (t): t is { id: string; path: string } =>
+        typeof t?.id === 'string' && typeof t?.path === 'string',
+    );
+    if (ok.length) found.push({ dir, themes: ok });
+  }
+  const pick =
+    found.find((c) => c.themes.some((t) => t.id === 'material')) ?? found[0] ?? null;
+  if (!pick) return null;
+  const darkDef = pick.themes.find((t) => t.id === 'material') ?? pick.themes.find((t) => !t.id.endsWith('-light')) ?? pick.themes[0];
+  const lightDef = pick.themes.find((t) => t.id === `${darkDef.id}-light`) ?? darkDef;
+  const load = async (path: string): Promise<IconTheme | null> => {
+    const file = await realInside(pick.dir, path);
+    if (!file) return null;
+    return normalizeIconTheme(JSON.parse(await readFile(file, 'utf8').catch(() => 'null')));
+  };
+  const dark = await load(darkDef.path);
+  if (!dark) return null;
+  const light = (await load(lightDef.path)) ?? dark;
+  return { dir: pick.dir, dark, light };
+}
+
+/** `rel` joined to `dir`, or null when it would leave `dir` (absolute, `..`, NUL). */
+export function insideDir(dir: string, rel: string): string | null {
+  if (typeof rel !== 'string' || !rel || rel.includes('\0') || isAbsolute(rel)) return null;
+  if (rel.split(/[\\/]/).includes('..')) return null;
+  return join(dir, rel);
+}
+
+/**
+ * Like `insideDir`, but on disk: the real path (links in any parent folder resolved) must stay
+ * inside the real `dir`, and must be a file. Null otherwise.
+ */
+export async function realInside(dir: string, rel: string): Promise<string | null> {
+  const file = insideDir(dir, rel);
+  if (!file) return null;
+  try {
+    const [base, target] = await Promise.all([realpath(dir), realpath(file)]);
+    const st = await stat(target);
+    return st.isFile() && target.startsWith(base + sep) ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+const MAX_ICON_BYTES = 256 << 10;
+
 export default function activate(orca: OrcaWorkerApi): void {
   /** Traduttore nella lingua scelta nel setting `language` (auto = lingua del sistema). */
   const translator = async (): Promise<Translate> =>
@@ -735,6 +821,35 @@ export default function activate(orca: OrcaWorkerApi): void {
       // status bar non disponibile (Orca più vecchio, plugin disabilitato): si ignora
     }
   }
+
+  // Icone dei file dal tema di icone installato (letto una volta: Orca riavvia il worker al cambio plugin).
+  let themes: Promise<FoundIconThemes | null> | null = null;
+  const iconThemes = (): Promise<FoundIconThemes | null> =>
+    (themes ??= findIconThemes().catch(() => null));
+
+  orca.panels.handle('icons.theme', async () => {
+    const t = await iconThemes();
+    return t ? { dark: t.dark, light: t.light } : { dark: null, light: null };
+  });
+
+  orca.panels.handle('icons.get', async ({ ids }) => {
+    const t = await iconThemes();
+    const icons: Record<string, string> = {};
+    if (!t || !Array.isArray(ids)) return { icons };
+    // Solo gli id nominati dal tema, solo .svg dentro la cartella del plugin: mai altri file.
+    const allowed = new Set([...iconIds(t.dark), ...iconIds(t.light)]);
+    for (const id of ids.slice(0, 200)) {
+      if (typeof id !== 'string' || !allowed.has(id) || !id.toLowerCase().endsWith('.svg')) continue;
+      const file = await realInside(t.dir, id);
+      if (!file) continue;
+      const st = await stat(file).catch(() => null);
+      if (!st?.isFile() || st.size > MAX_ICON_BYTES) continue;
+      const svg = await readFile(file).catch(() => null);
+      // Mostrate come <img>: un SVG così non esegue script.
+      if (svg) icons[id] = `data:image/svg+xml;base64,${svg.toString('base64')}`;
+    }
+    return { icons };
+  });
 
   orca.panels.handle('repos.list', async () => {
     const t0 = Date.now();
