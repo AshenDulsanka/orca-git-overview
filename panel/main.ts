@@ -1780,8 +1780,12 @@ function treeNodes<T extends FileEntry>(
       h('span', { class: 'cnt' }, cur.pending ? '' : String(countFiles(cur))),
     );
     const det = h('details', { open }, summary, body);
+    // A <details> created open also fires `toggle`: only a real closed-to-open change is a reopen.
+    let wasOpen = open;
     det.addEventListener('toggle', () => {
-      if (det.open) fill(true);
+      const reopened = det.open && !wasOpen;
+      wasOpen = det.open;
+      if (det.open) fill(reopened);
       if (det.open === lazy) S.closed.add(key);
       else S.closed.delete(key);
       const next = folderIcon(name, det.open);
