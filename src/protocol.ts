@@ -140,8 +140,9 @@ declare module 'orca' {
       output: { files: string[]; total: number; ignoredFiles: string[]; ignoredDirs: string[] };
     };
     'repo.ignoredDir': {
-      input: { path: string; dir: string };
-      output: { files: string[]; truncated: boolean };
+      input: { path: string; dirs: string[] };
+      /** files per folder; truncated: folders only partly (or not) listed, over the shared cap. */
+      output: { files: Record<string, string[]>; truncated: string[] };
     };
     /** Scrive su .git (refs remoti): solo su azione esplicita dell'utente. Un repo per richiesta. */
     'repo.fetch': {

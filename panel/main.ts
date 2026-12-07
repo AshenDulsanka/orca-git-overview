@@ -527,7 +527,8 @@ async function loadTree(path: string): Promise<void> {
     // Ignored folders opened before: reload their files too (they may have changed).
     const opened = [...T.dirFiles.keys()];
     T.dirFiles = new Map();
-    for (const dir of opened) if (a.ignoredDirs.includes(dir)) void loadIgnoredDir(T, dir);
+    const still = opened.filter((d) => a.ignoredDirs.includes(d));
+    if (still.length) void loadIgnoredDirs(T, still);
   } catch (e) {
     if (S.tree === T) T.note = msg(e);
   }
@@ -536,21 +537,24 @@ async function loadTree(path: string): Promise<void> {
 }
 
 /** Lists an ignored folder the first time it is opened in the Files tab. */
-async function loadIgnoredDir(T: NonNullable<typeof S.tree>, dir: string): Promise<void> {
-  if (T.dirLoading.has(dir)) return;
-  T.dirLoading.add(dir);
+async function loadIgnoredDirs(T: NonNullable<typeof S.tree>, dirs: string[]): Promise<void> {
+  const todo = dirs.filter((d) => !T.dirLoading.has(d));
+  if (!todo.length) return;
+  for (const d of todo) T.dirLoading.add(d);
   try {
-    const a = await req('repo.ignoredDir', { path: T.path, dir }, 60_000);
-    T.dirFiles.set(
-      dir,
-      a.files.map((p: string) => ({ path: p, code: '', added: null, deleted: null, ignored: true })),
-    );
-    if (a.truncated) T.note = t('ignoredCapped', { dir });
+    // One request for all of them: one git scan in the worker, one shared file cap.
+    const a = await req('repo.ignoredDir', { path: T.path, dirs: todo }, 60_000);
+    for (const d of todo)
+      T.dirFiles.set(
+        d,
+        (a.files[d] ?? []).map((p: string) => ({ path: p, code: '', added: null, deleted: null, ignored: true })),
+      );
+    if (a.truncated.length) T.note = t('ignoredCapped', { dir: a.truncated.join(', ') });
   } catch (e) {
-    T.dirFiles.set(dir, []);
+    for (const d of todo) T.dirFiles.set(d, []);
     T.note = msg(e);
   }
-  T.dirLoading.delete(dir);
+  for (const d of todo) T.dirLoading.delete(d);
   if (S.tree === T) render();
 }
 
@@ -1952,7 +1956,7 @@ function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElem
           'button',
           {
             class: 'btn',
-            onclick: () => unlisted.forEach((d) => void loadIgnoredDir(T, d)),
+            onclick: () => void loadIgnoredDirs(T, unlisted),
           },
           t('ignoredList'),
         ),
@@ -1980,7 +1984,7 @@ function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElem
       true,
       0,
       '',
-      (dir) => void loadIgnoredDir(T, dir),
+      (dir) => void loadIgnoredDirs(T, [dir]),
     ),
   );
 }

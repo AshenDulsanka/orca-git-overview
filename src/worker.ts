@@ -1364,20 +1364,36 @@ export default function activate(orca: OrcaWorkerApi): void {
   });
 
   /** The files of an ignored folder (opened in the Files tab). Links are listed, never followed. */
-  orca.panels.handle('repo.ignoredDir', async ({ path, dir }) => {
+  // One call for any number of folders: one git scan, and MAX_IGNORED_DIR files in all.
+  orca.panels.handle('repo.ignoredDir', async ({ path, dirs }) => {
     await assertRepo(path);
-    assertRel(dir);
-    const rel = dir.replace(/\\/g, '/').replace(/\/+$/, '');
-    if (rel.split('/').includes('.git')) throw new Error('invalid path');
-    // Only a folder git itself reports as ignored as a whole: never any folder of the repo.
+    if (!Array.isArray(dirs) || dirs.length === 0 || dirs.length > MAX_TREE) throw new Error('invalid path');
+    const rels = [...new Set(dirs.map((d) => assertRel(d).replace(/\\/g, '/').replace(/\/+$/, '')))];
+    if (rels.some((r) => r.split('/').includes('.git'))) throw new Error('invalid path');
+    // Only folders git itself reports as ignored as a whole: never any folder of the repo.
     const ign = await git(
       path,
       ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
       30_000,
     );
-    if (!splitIgnored(ign).dirs.includes(rel)) throw new Error('not an ignored folder');
-    await assertInside(path, rel);
-    return listDir(join(path, rel), rel, MAX_IGNORED_DIR);
+    const ignored = new Set(splitIgnored(ign).dirs);
+    if (rels.some((r) => !ignored.has(r))) throw new Error('not an ignored folder');
+    const files: Record<string, string[]> = {};
+    const truncated: string[] = [];
+    let budget = MAX_IGNORED_DIR;
+    for (const rel of rels) {
+      if (budget <= 0) {
+        files[rel] = [];
+        truncated.push(rel);
+        continue;
+      }
+      await assertInside(path, rel);
+      const r = await listDir(join(path, rel), rel, budget);
+      files[rel] = r.files;
+      budget -= r.files.length;
+      if (r.truncated) truncated.push(rel);
+    }
+    return { files, truncated };
   });
 
   orca.panels.handle('file.diff', async ({ path, file, group }) => {

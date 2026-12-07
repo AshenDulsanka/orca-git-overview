@@ -79,10 +79,13 @@ test('repo.ignoredDir lists only folders git reports as ignored', async () => {
     await w.request('repos.names', {});
     const tree = (await w.request('repo.tree', { path: repo })) as { ignoredDirs: string[] };
     assert.deepEqual(tree.ignoredDirs, ['deps']);
-    const listed = (await w.request('repo.ignoredDir', { path: repo, dir: 'deps' })) as { files: string[] };
-    assert.deepEqual(listed.files, ['deps/pkg/index.js']);
-    await assert.rejects(w.request('repo.ignoredDir', { path: repo, dir: 'src' }));
-    await assert.rejects(w.request('repo.ignoredDir', { path: repo, dir: '.git' }));
+    const listed = (await w.request('repo.ignoredDir', { path: repo, dirs: ['deps'] })) as {
+      files: Record<string, string[]>;
+      truncated: string[];
+    };
+    assert.deepEqual(listed, { files: { deps: ['deps/pkg/index.js'] }, truncated: [] });
+    await assert.rejects(w.request('repo.ignoredDir', { path: repo, dirs: ['src'] }));
+    await assert.rejects(w.request('repo.ignoredDir', { path: repo, dirs: ['deps', '.git'] }));
   } finally {
     w.deactivate();
     rmSync(root, { recursive: true, force: true });
