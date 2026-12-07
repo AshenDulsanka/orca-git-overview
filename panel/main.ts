@@ -19,6 +19,7 @@ import type {
   FileGroup,
   GraphCommit,
   RepoStatus,
+  SearchHit,
 } from '../src/protocol';
 
 declare const orca: {
@@ -52,7 +53,7 @@ const req = <K extends keyof Requests>(
 let lang: Lang = 'en';
 let t: Translate = makeT(lang);
 
-type Tab = 'changes' | 'files' | 'branches' | 'graph';
+type Tab = 'changes' | 'files' | 'search' | 'branches' | 'graph';
 
 interface GraphState {
   commits: GraphCommit[];
@@ -112,6 +113,20 @@ const S = {
     sel: string | null;
   },
   treeFilter: '',
+  /** Search tab: results of the last search in the selected repo. */
+  search: null as null | {
+    path: string;
+    key: string;
+    hits: SearchHit[];
+    truncated: boolean;
+    capped: Set<string>;
+    perFileLimit: number;
+    error: string;
+    loading: boolean;
+    sel: string | null;
+  },
+  searchQuery: '',
+  searchOpts: { matchCase: false, regex: false, word: false },
   fileView: 'tree' as 'flat' | 'tree',
   hist: null as null | {
     file: string;
@@ -308,6 +323,7 @@ function resetDetail(path: string | null): void {
   S.graph = null;
   S.hist = null;
   S.tree = null;
+  S.search = null;
 }
 
 let filesSeq = 0;
@@ -357,6 +373,7 @@ async function select(path: string): Promise<void> {
   void loadFiles(path);
   if (S.tab === 'graph') void loadGraph(path);
   if (S.tab === 'files') void loadTree(path);
+  if (S.tab === 'search' && S.searchQuery.trim()) void runSearch(path, true);
   try {
     const b = await req('repo.branches', { path });
     if (S.selected === path) S.branches = b.branches;
@@ -396,6 +413,71 @@ async function loadTree(path: string): Promise<void> {
 }
 
 /** Opens a file in the central editor (a copy when the repo is outside the active workspace). */
+let searchSeq = 0;
+let searchTimer: number | undefined;
+
+/** Search while typing: waits for a short pause so every keystroke does not start a `git grep`. */
+function scheduleSearch(path: string): void {
+  clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => void runSearch(path), 300);
+}
+
+/** Runs the search in `path` (skipped when the same search already has results, unless `force`). */
+async function runSearch(path: string, force = false): Promise<void> {
+  clearTimeout(searchTimer);
+  const query = S.searchQuery;
+  if (!query.trim()) {
+    searchSeq++;
+    S.search = null;
+    render();
+    return;
+  }
+  const key = JSON.stringify([path, query, S.searchOpts]);
+  if (!force && S.search?.key === key && !S.search.loading && !S.search.error) return;
+  const seq = ++searchSeq;
+  const prev = S.search?.path === path ? S.search : null;
+  S.search = {
+    path,
+    key,
+    hits: prev?.hits ?? [],
+    truncated: prev?.truncated ?? false,
+    capped: prev?.capped ?? new Set(),
+    perFileLimit: prev?.perFileLimit ?? 0,
+    error: '',
+    loading: true,
+    sel: prev?.sel ?? null,
+  };
+  render();
+  try {
+    const r = await req('repo.search', { path, query, ...S.searchOpts }, 30_000);
+    if (seq !== searchSeq || !S.search) return;
+    S.search = {
+      ...S.search,
+      hits: r.hits,
+      truncated: r.truncated,
+      capped: new Set(r.cappedFiles ?? []),
+      perFileLimit: r.perFileLimit ?? 0,
+      error: r.error ?? '',
+      loading: false,
+    };
+  } catch (e) {
+    if (seq !== searchSeq || !S.search) return;
+    S.search = { ...S.search, error: msg(e), loading: false };
+  }
+  render();
+}
+
+/** Opens a search result at its line (a copy when the repo is outside the active workspace). */
+async function openHit(repo: RepoStatus, hit: SearchHit): Promise<void> {
+  if (S.search) S.search.sel = `${hit.path}:${hit.line}`;
+  render();
+  const r = await call(t('lblOpenFile'), 'file.open', { repoPath: repo.path, file: hit.path, line: hit.line });
+  if (r && !r.opened) {
+    S.note = openFailure(r.reason, repo.path);
+    render();
+  }
+}
+
 async function viewFile(repo: RepoStatus, file: string): Promise<void> {
   if (S.tree) S.tree.sel = file;
   render();
@@ -1731,10 +1813,151 @@ function viewFiles(repo: RepoStatus): HTMLElement {
   return root;
 }
 
+function hitRow(repo: RepoStatus, hit: SearchHit): HTMLElement {
+  // Leading spaces dropped from the view; spans (from git) shift with them.
+  const lead = hit.text.length - hit.text.trimStart().length;
+  const shown = hit.text.slice(lead);
+  const parts: Child[] = [hit.cut || lead > 40 ? '… ' : ''];
+  let k = 0;
+  for (const [a0, b0] of hit.spans) {
+    const a = Math.max(k, a0 - lead);
+    const b = Math.min(shown.length, b0 - lead);
+    if (b <= a) continue;
+    parts.push(shown.slice(k, a), h('mark', {}, shown.slice(a, b)));
+    k = b;
+  }
+  parts.push(shown.slice(k));
+  const id = `${hit.path}:${hit.line}`;
+  return h(
+    'div',
+    {
+      class: 'row-item hit-row' + (S.search?.sel === id ? ' cur' : ''),
+      title: `${hit.path}:${hit.line}`,
+      onclick: () => void openHit(repo, hit),
+    },
+    h('span', { class: 'hit-ln' }, String(hit.line)),
+    h('span', { class: 'hit-text' }, ...parts),
+  );
+}
+
+function viewSearch(repo: RepoStatus): HTMLElement {
+  const R = S.search?.path === repo.path ? S.search : null;
+  const input = h('input', {
+    type: 'search',
+    class: 'filter grow',
+    placeholder: t('searchRepo'),
+    'aria-label': t('searchRepo'),
+    oninput: (e: Event) => {
+      S.searchQuery = (e.target as HTMLInputElement).value;
+      scheduleSearch(repo.path);
+    },
+    onkeydown: (e: KeyboardEvent) => {
+      if (e.key === 'Enter') void runSearch(repo.path, true);
+    },
+  });
+  input.value = S.searchQuery;
+  const opt = (k: keyof typeof S.searchOpts, label: string, tip: string, cls: string) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        class: `opt ${cls}` + (S.searchOpts[k] ? ' on' : ''),
+        title: tip,
+        'aria-label': tip,
+        'aria-pressed': S.searchOpts[k] ? 'true' : 'false',
+        onclick: () => {
+          S.searchOpts = { ...S.searchOpts, [k]: !S.searchOpts[k] };
+          void orca.storage.set('searchOpts', S.searchOpts);
+          void runSearch(repo.path, true);
+        },
+      },
+      label,
+    );
+  const root = h(
+    'div',
+    { class: 'stack' },
+    h(
+      'div',
+      { class: 'toolbar' },
+      input,
+      opt('matchCase', 'Aa', t('optCase'), ''),
+      opt('word', 'ab', t('optWord'), 'opt-word'),
+      opt('regex', '.*', t('optRegex'), ''),
+    ),
+  );
+  if (!S.searchQuery.trim()) {
+    root.append(h('div', { class: 'empty' }, t('searchHint')));
+    return root;
+  }
+  if (!R) {
+    root.append(h('div', { class: 'empty' }, t('loading')));
+    return root;
+  }
+  if (R.error) root.append(h('div', { class: 'note err' }, R.error));
+  const byFile = new Map<string, SearchHit[]>();
+  for (const hit of R.hits) {
+    const list = byFile.get(hit.path);
+    if (list) list.push(hit);
+    else byFile.set(hit.path, [hit]);
+  }
+  root.append(
+    h(
+      'div',
+      { class: 'toolbar' },
+      h(
+        'span',
+        { class: 'muted grow' },
+        R.loading && !R.hits.length
+          ? t('searching')
+          : R.hits.length
+            ? t('searchResults', { n: R.hits.length, f: byFile.size })
+            : R.error
+              ? ''
+              : t('searchNone'),
+      ),
+      R.loading && h('span', { class: 'spin', title: t('searching') }),
+    ),
+  );
+  if (R.truncated) root.append(h('div', { class: 'muted' }, t('searchTruncated', { n: R.hits.length })));
+  if (R.capped.size)
+    root.append(h('div', { class: 'muted' }, t('searchCapped', { n: R.capped.size, max: R.perFileLimit })));
+  const rows = h('div', { class: 'rows' });
+  for (const [path, hits] of byFile) {
+    const key = `s:${repo.path}:${path}`;
+    const i = path.lastIndexOf('/');
+    const det = h(
+      'details',
+      { open: !S.closed.has(key) },
+      h(
+        'summary',
+        { class: 'row-item dir-row', title: path },
+        svgIcon('chevron', 'ico chev'),
+        fileIcon(path),
+        h('span', { class: 'rname' }, path.slice(i + 1)),
+        i >= 0 && h('span', { class: 'rdir' }, path.slice(0, i)),
+        h(
+          'span',
+          { class: 'cnt', title: R.capped.has(path) ? t('searchCappedFile', { max: R.perFileLimit }) : '' },
+          R.capped.has(path) ? `${hits.length}+` : String(hits.length),
+        ),
+      ),
+      h('div', { class: 'tree-body' }, ...hits.map((hit) => hitRow(repo, hit))),
+    );
+    det.addEventListener('toggle', () => {
+      if (det.open) S.closed.delete(key);
+      else S.closed.add(key);
+    });
+    rows.append(det);
+  }
+  root.append(rows);
+  return root;
+}
+
 function viewRepo(repo: RepoStatus): HTMLElement {
   const tabs: [Tab, string, number | null][] = [
     ['changes', t('tabChanges'), S.files.length || null],
     ['files', t('tabFiles'), null],
+    ['search', t('tabSearch'), null],
     ['branches', t('tabBranches'), null],
     ['graph', t('tabGraph'), null],
   ];
@@ -1745,7 +1968,13 @@ function viewRepo(repo: RepoStatus): HTMLElement {
       : h(
           'div',
           { class: 'tabbody', 'data-scroll': `tab:${S.tab}:${repo.path}` },
-          S.tab === 'changes' ? viewChanges(repo) : S.tab === 'files' ? viewFiles(repo) : viewBranches(repo),
+          S.tab === 'changes'
+            ? viewChanges(repo)
+            : S.tab === 'files'
+              ? viewFiles(repo)
+              : S.tab === 'search'
+                ? viewSearch(repo)
+                : viewBranches(repo),
         );
   return h(
     'div',
@@ -1801,6 +2030,7 @@ function viewRepo(repo: RepoStatus): HTMLElement {
               void orca.storage.set('tab', id);
               if (id === 'graph' && !S.graph) void loadGraph(repo.path);
               if (id === 'files') void loadTree(repo.path); // never reuse a stale tree
+              if (id === 'search' && S.search?.path !== repo.path) void runSearch(repo.path);
               render();
             },
           },
@@ -2062,6 +2292,14 @@ summary .cnt { margin-left:auto }
 .vsplit:hover { background:var(--primary) }
 .cmsg { margin:0; white-space:pre-wrap; font:12px var(--orca-font-mono, ui-monospace, monospace); opacity:.9 }
 .cmsg-one { font-size:12.5px }
+/* ricerca */
+.opt { font:600 11.5px var(--orca-font-mono, ui-monospace, monospace); min-width:26px; height:26px; padding:0 6px; border-radius:var(--radius); border:1px solid transparent; background:transparent; color:var(--dim); cursor:pointer; flex:none }
+.opt:hover { color:var(--fg); background:var(--hover) } .opt.on { background:var(--sel); color:var(--sel-fg); border-color:var(--ring) }
+.opt-word { text-decoration:underline; text-underline-offset:3px }
+.hit-row { padding-left:30px; gap:8px; font-family:var(--orca-font-mono, ui-monospace, monospace); font-size:12px }
+.hit-ln { flex:none; min-width:28px; text-align:right; color:var(--dim); font-size:11px }
+.hit-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:pre }
+.hit-text mark { background:color-mix(in srgb, var(--c-warn) 38%, transparent); color:inherit; border-radius:2px; padding:0 1px }
 .tip { display:none; position:fixed; z-index:1002; max-width:280px; padding:4px 8px; border-radius:5px; font-size:12px; line-height:1.35; white-space:pre-line;
   pointer-events:none; color:var(--pop-fg); background:var(--pop); border:1px solid var(--line); box-shadow:0 2px 8px rgba(0,0,0,.4) }
 `;
@@ -2071,9 +2309,18 @@ document.head.append(h('style', {}, STYLE));
 void (async () => {
   S.onlyDirty = (await orca.storage.get('onlyDirty')) === true;
   const savedTab = await orca.storage.get('tab');
-  if (savedTab === 'changes' || savedTab === 'files' || savedTab === 'branches' || savedTab === 'graph')
+  if (
+    savedTab === 'changes' ||
+    savedTab === 'files' ||
+    savedTab === 'search' ||
+    savedTab === 'branches' ||
+    savedTab === 'graph'
+  )
     S.tab = savedTab;
   S.graphRemotes = (await orca.storage.get('graphRemotes')) !== false;
+  const so = (await orca.storage.get('searchOpts')) as Partial<typeof S.searchOpts> | null;
+  if (so && typeof so === 'object')
+    S.searchOpts = { matchCase: so.matchCase === true, regex: so.regex === true, word: so.word === true };
   S.fileView = (await orca.storage.get('fileView')) === 'flat' ? 'flat' : 'tree';
   lang = resolveLang(await orca.settings.get('language'), navigator.language);
   t = makeT(lang);

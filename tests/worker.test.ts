@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   findRepos,
+  GREP_COLORS,
+  parseGrep,
   ensureIgnored,
   outsidePath,
   assertHash,
@@ -263,4 +265,61 @@ test('outsidePath: keyed by repo and full path, so the same file name in two rep
   assert.notDeepEqual(a, b);
   assert.notDeepEqual(a, c);
   assert.deepEqual(outsidePath('files', 'r', 'a/b.md'), ['files', 'r', 'a', 'b.md']);
+});
+
+test('parseGrep: spans from git colour markers, LF in a path, CRLF, long lines cut, cut-off record dropped', () => {
+  const NUL = String.fromCharCode(0);
+  const ON = '\x1b[1;31m';
+  const OFF = '\x1b[m';
+  const rec = (path: string, line: number, text: string) => `${path}${NUL}${line}${NUL}${text}\n`;
+  const out =
+    rec('src/a.ts', 12, `const ${ON}foo${OFF} = ${ON}foo${OFF}2;`) +
+    rec('weird\nname.md', 3, `é é ${ON}foo${OFF}\r`) +
+    rec('big.min.js', 1, `${'x'.repeat(1000)}${ON}foo${OFF}${'y'.repeat(1000)}`) +
+    `partial${NUL}9${NUL}no line end`;
+  const hits = parseGrep(out);
+  assert.equal(hits.length, 3);
+  assert.deepEqual(hits[0], {
+    path: 'src/a.ts',
+    line: 12,
+    text: 'const foo = foo2;',
+    spans: [
+      [6, 9],
+      [12, 15],
+    ],
+  });
+  assert.equal(hits[1].path, 'weird\nname.md');
+  assert.equal(hits[1].text, 'é é foo');
+  assert.deepEqual(hits[1].spans, [[4, 7]]);
+  const big = hits[2];
+  assert.ok(big.text.length <= 400);
+  const [a, b] = big.spans[0];
+  assert.equal(big.text.slice(a, b), 'foo');
+  assert.equal((big.cut ?? 0) + a, 1000);
+});
+
+test('parseGrep: real git grep output with the plugin flags, despite other colours and grep.column in git config', () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-grep-'));
+  try {
+    sh(root, 'init', '-q');
+    writeFileSync(join(root, 'a.txt'), 'one Foo two foo\nnothing\n');
+    sh(root, 'add', 'a.txt');
+    const out = execFileSync(
+      'git',
+      ['-c', 'color.grep.filename=magenta', '-c', 'color.grep.lineNumber=green', '-c', 'grep.column=true',
+        ...GREP_COLORS, 'grep', '--color=always', '--no-column', '-z', '-n', '-I', '-i', '-F', '-e', 'foo', '--'],
+      { cwd: root, encoding: 'utf8' },
+    );
+    const hits = parseGrep(out);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].path, 'a.txt');
+    assert.equal(hits[0].line, 1);
+    assert.equal(hits[0].text, 'one Foo two foo');
+    assert.deepEqual(hits[0].spans, [
+      [4, 7],
+      [12, 15],
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

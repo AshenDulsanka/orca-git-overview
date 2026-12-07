@@ -127,6 +127,10 @@ npm install && npm run typecheck
   branch and status, then the tabs), and every tab uses the full panel height, the graph included.
 - File and folder icons come from the icon theme installed in Orca (Material Icons when installed,
   with its light variant on light themes), read from Orca's plugin folder; without one, plain icons.
+- New **Search** tab: `git grep` in the selected repo (tracked and new, not ignored, text files only),
+  with match case, whole word and regex options. Results are grouped by file with the match
+  highlighted; clicking one opens the file at that line (through the `orca` CLI's `file open --line`;
+  without the CLI the file opens at the top). At most 2000 results, 100 per file.
 - Dropdowns are drawn by the panel with Orca's theme colours (the native select was unreadable in dark
   themes).
 
