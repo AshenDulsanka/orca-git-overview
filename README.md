@@ -36,7 +36,7 @@ stage, commit or discard anything.
 ## Features
 
 - **Repositories**: branch, ahead/behind, staged / modified / untracked / conflict counts, stash, last commit. Optional "only dirty" filter.
-- **Files**: every file of the repo (tracked plus new, not ignored), as a tree whose folders load when opened, or a list you can filter by path. Clicking a file opens it in a central tab.
+- **Files**: every file of the repo, like VS Code: files hidden by `.gitignore` are shown greyed (a wholly ignored folder such as `node_modules` lists its files when opened, at most 5000), as a tree whose folders load when opened, or a list you can filter by path. Clicking a file opens it in a central tab.
 - **Changes**: file list (flat or tree) with status letters and +/- line counts. Clicking a file opens its diff in a central tab.
 - **Diff**: side-by-side diff in an editor tab named after the file (`<file name>.gitdiff`, reused when you reopen the same file), for working-tree changes, commits and file history. A native Orca diff is available too.
 - **File history**: commits that touched a file, following renames.
@@ -136,6 +136,7 @@ npm install && npm run typecheck
   a file being added, removed or edited, or a commit, checkout or fetch. Git's object store, the
   plugin's previews and `node_modules` are ignored. Where folders cannot be watched, it checks every
   10 seconds instead.
+- **Ignored files** in the Files tab, greyed like in VS Code; ignored folders list their files when opened.
 - Dropdowns are drawn by the panel with Orca's theme colours (the native select was unreadable in dark
   themes).
 

@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import {
   findRepos,
   isRelevantChange,
+  splitIgnored,
+  listDir,
   GREP_COLORS,
   parseGrep,
   ensureIgnored,
@@ -332,4 +334,26 @@ test('isRelevantChange: file edits and git state count; git objects, previews an
     assert.equal(isRelevantChange(yes), true, String(yes));
   for (const no of ['.git/objects/ab/cdef', '.git/logs/HEAD', '.git/index.lock', '.orca-overview/files/x.ts', 'node_modules/pkg/index.js', 'node_modules'])
     assert.equal(isRelevantChange(no), false, no);
+});
+
+test('splitIgnored: ignored folders and files apart, .git left out', () => {
+  const out = ['node_modules/', '.env', 'dist/', '.git/', 'a/b.log', ''].join('\0');
+  assert.deepEqual(splitIgnored(out), { files: ['.env', 'a/b.log'], dirs: ['dist', 'node_modules'] });
+});
+
+test('listDir: files of a folder, capped, .git skipped', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-dir-'));
+  try {
+    mkdirSync(join(root, 'nm', 'pkg', '.git'), { recursive: true });
+    writeFileSync(join(root, 'nm', 'pkg', 'index.js'), '');
+    writeFileSync(join(root, 'nm', 'pkg', '.git', 'HEAD'), '');
+    writeFileSync(join(root, 'nm', 'a.txt'), '');
+    assert.deepEqual(await listDir(join(root, 'nm'), 'nm', 10), {
+      files: ['nm/a.txt', 'nm/pkg/index.js'],
+      truncated: false,
+    });
+    assert.deepEqual(await listDir(join(root, 'nm'), 'nm', 1), { files: ['nm/a.txt'], truncated: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

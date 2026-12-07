@@ -108,6 +108,13 @@ const S = {
     path: string;
     files: FileEntry[];
     total: number;
+    /** Folders .gitignore hides as a whole (node_modules, dist): listed when opened. */
+    ignoredDirs: string[];
+    /** Files of the ignored folders opened so far, per folder. */
+    dirFiles: Map<string, FileEntry[]>;
+    dirLoading: Set<string>;
+    /** Ignored folders that could not be listed: tried again when opened again. */
+    dirFailed: Set<string>;
     loading: boolean;
     note: string;
     sel: string | null;
@@ -501,6 +508,10 @@ async function loadTree(path: string): Promise<void> {
     path,
     files: prev?.files ?? ([] as FileEntry[]),
     total: prev?.total ?? 0,
+    ignoredDirs: prev?.ignoredDirs ?? ([] as string[]),
+    dirFiles: prev?.dirFiles ?? new Map<string, FileEntry[]>(),
+    dirLoading: new Set<string>(),
+    dirFailed: new Set<string>(),
     loading: true,
     note: '',
     sel: prev?.sel ?? null,
@@ -510,12 +521,47 @@ async function loadTree(path: string): Promise<void> {
   try {
     const a = await req('repo.tree', { path }, 60_000);
     if (S.tree !== T || seq !== treeSeq) return;
-    T.files = a.files.map((p: string) => ({ path: p, code: '', added: null, deleted: null }));
+    T.files = [
+      ...a.files.map((p: string) => ({ path: p, code: '', added: null, deleted: null })),
+      ...a.ignoredFiles.map((p: string) => ({ path: p, code: '', added: null, deleted: null, ignored: true })),
+    ];
     T.total = a.total;
+    T.ignoredDirs = a.ignoredDirs;
+    // Ignored folders opened before: reload their files too (they may have changed).
+    const opened = [...T.dirFiles.keys()];
+    T.dirFiles = new Map();
+    const still = opened.filter((d) => a.ignoredDirs.includes(d));
+    if (still.length) void loadIgnoredDirs(T, still);
   } catch (e) {
     if (S.tree === T) T.note = msg(e);
   }
   T.loading = false;
+  if (S.tree === T) render();
+}
+
+/** Lists an ignored folder the first time it is opened in the Files tab. */
+async function loadIgnoredDirs(T: NonNullable<typeof S.tree>, dirs: string[]): Promise<void> {
+  const todo = dirs.filter((d) => !T.dirLoading.has(d));
+  if (!todo.length) return;
+  for (const d of todo) T.dirLoading.add(d);
+  try {
+    // One request for all of them: one git scan in the worker, one shared file cap.
+    const a = await req('repo.ignoredDir', { path: T.path, dirs: todo }, 60_000);
+    // Only folders actually listed are cached; skipped ones stay pending, failed ones retry on open.
+    for (const [d, list] of Object.entries(a.files)) {
+      T.dirFailed.delete(d);
+      T.dirFiles.set(
+        d,
+        list.map((p: string) => ({ path: p, code: '', added: null, deleted: null, ignored: true })),
+      );
+    }
+    for (const d of a.failed) T.dirFailed.add(d);
+    if (a.truncated.length) T.note = t('ignoredCapped', { dir: a.truncated.join(', ') });
+  } catch (e) {
+    for (const d of todo) T.dirFailed.add(d);
+    T.note = msg(e);
+  }
+  for (const d of todo) T.dirLoading.delete(d);
   if (S.tree === T) render();
 }
 
@@ -1636,18 +1682,45 @@ interface TreeNode<T> {
   name: string;
   dirs: Map<string, TreeNode<T>>;
   files: T[];
+  /** Hidden by .gitignore: shown greyed. */
+  ignored?: boolean;
+  /** An ignored folder whose files are not listed yet: its path, loaded when opened. */
+  pending?: string;
+  /** A folder git reports as ignored as a whole: path compaction stops here (stable open state). */
+  ignoredRoot?: boolean;
 }
 
-function buildTree<T extends FileEntry>(files: T[]): TreeNode<T> {
+/** `ignoredDirs`: folders ignored as a whole; `dirFiles`: the files of those already opened. */
+function buildTree<T extends FileEntry>(
+  files: T[],
+  ignoredDirs: string[] = [],
+  dirFiles?: Map<string, T[]>,
+): TreeNode<T> {
   const root: TreeNode<T> = { name: '', dirs: new Map(), files: [] };
-  for (const f of files) {
+  const nodeAt = (parts: string[]): TreeNode<T> => {
     let node = root;
-    for (const part of f.path.split('/').slice(0, -1)) {
+    for (const part of parts) {
       if (!node.dirs.has(part)) node.dirs.set(part, { name: part, dirs: new Map(), files: [] });
       node = node.dirs.get(part)!;
     }
-    node.files.push(f);
+    return node;
+  };
+  const add = (f: T) => nodeAt(f.path.split('/').slice(0, -1)).files.push(f);
+  files.forEach(add);
+  for (const dir of ignoredDirs) {
+    const node = nodeAt(dir.split('/'));
+    node.ignored = true;
+    node.ignoredRoot = true;
+    const loaded = dirFiles?.get(dir);
+    if (loaded) loaded.forEach(add);
+    else node.pending = dir;
   }
+  // Everything below an ignored folder is ignored too.
+  const mark = (n: TreeNode<T>, ign: boolean) => {
+    if (ign) n.ignored = true;
+    for (const d of n.dirs.values()) mark(d, !!n.ignored);
+  };
+  mark(root, false);
   return root;
 }
 
@@ -1658,7 +1731,7 @@ const countFiles = <T>(n: TreeNode<T>): number =>
 function mergedDir<T>(d: TreeNode<T>): { node: TreeNode<T>; name: string } {
   let node = d;
   let name = d.name;
-  while (node.files.length === 0 && node.dirs.size === 1) {
+  while (!node.ignoredRoot && node.files.length === 0 && node.dirs.size === 1) {
     node = [...node.dirs.values()][0];
     name += '/' + node.name;
   }
@@ -1676,6 +1749,8 @@ function treeNodes<T extends FileEntry>(
   lazy: boolean,
   depth = 0,
   prefix = '',
+  /** An unlisted ignored folder is shown open: load it (`retry`: opened by the user). Returns the text to show. */
+  onPending?: (dir: string, retry: boolean) => string,
 ): Node[] {
   const out: Node[] = [];
   for (const d of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1685,22 +1760,32 @@ function treeNodes<T extends FileEntry>(
     // In `S.closed` = invertito rispetto al default (chiuso se lazy, aperto altrimenti).
     const open = lazy ? S.closed.has(key) : !S.closed.has(key);
     const body = h('div', { class: 'tree-body' });
-    const fill = () => {
-      if (!body.hasChildNodes()) body.append(...treeNodes(cur, scope, row, lazy, depth + 1, path));
+    const fill = (retry = false) => {
+      if (cur.pending) {
+        const text = onPending?.(cur.pending, retry) ?? t('loading');
+        body.replaceChildren(h('div', { class: 'muted', style: indent(depth + 1) }, text));
+        return;
+      }
+      if (!body.hasChildNodes())
+        body.append(...treeNodes(cur, scope, row, lazy, depth + 1, path, onPending));
     };
     if (open) fill();
     let icon = folderIcon(name, open);
     const summary = h(
       'summary',
-      { class: 'row-item dir-row', style: indent(depth) },
+      { class: 'row-item dir-row' + (cur.ignored ? ' ign' : ''), style: indent(depth) },
       svgIcon('chevron', 'ico chev'),
       icon,
       h('span', { class: 'rname' }, name),
-      h('span', { class: 'cnt' }, String(countFiles(cur))),
+      h('span', { class: 'cnt' }, cur.pending ? '' : String(countFiles(cur))),
     );
     const det = h('details', { open }, summary, body);
+    // A <details> created open also fires `toggle`: only a real closed-to-open change is a reopen.
+    let wasOpen = open;
     det.addEventListener('toggle', () => {
-      if (det.open) fill();
+      const reopened = det.open && !wasOpen;
+      wasOpen = det.open;
+      if (det.open) fill(reopened);
       if (det.open === lazy) S.closed.add(key);
       else S.closed.delete(key);
       const next = folderIcon(name, det.open);
@@ -1725,7 +1810,7 @@ function fileRow(f: FileEntry, depth: number, flat: boolean, selected: boolean, 
   return h(
     'div',
     {
-      class: 'row-item file-row' + (selected ? ' cur' : ''),
+      class: 'row-item file-row' + (selected ? ' cur' : '') + (f.ignored ? ' ign' : ''),
       style: `padding-left:${(flat ? 10 : 30) + depth * 14}px`,
       title: f.path + (f.origPath ? ` ← ${f.origPath}` : ''),
       onclick,
@@ -1867,23 +1952,57 @@ function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElem
   const row = (f: FileEntry, depth: number, flat: boolean) =>
     fileRow(f, depth, flat, f.path === T.sel, () => void viewFile(repo, f.path));
   const q = S.treeFilter.trim().toLowerCase();
-  const flat = q ? T.files.filter((f) => f.path.toLowerCase().includes(q)) : T.files;
+  const all = [...T.files, ...[...T.dirFiles.values()].flat()];
+  const flat = q ? all.filter((f) => f.path.toLowerCase().includes(q)) : all;
   if (q || S.fileView === 'flat') {
-    if (flat.length === 0) return h('div', { class: 'empty' }, t(q ? 'noFileMatch' : 'noFiles'));
+    // Ignored folders not opened yet are not listed: say so, and offer to open them here.
+    const unlisted = T.ignoredDirs.filter((d) => !T.dirFiles.has(d));
+    const unlistedNote =
+      unlisted.length > 0 &&
+      h(
+        'div',
+        { class: 'muted ign-note' },
+        t('ignoredUnlisted', { n: unlisted.length }),
+        ' ',
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: () => void loadIgnoredDirs(T, unlisted),
+          },
+          t('ignoredList'),
+        ),
+      );
+    if (flat.length === 0)
+      return h('div', { class: 'stack' }, h('div', { class: 'empty' }, t(q ? 'noFileMatch' : 'noFiles')), unlistedNote);
     const shown = flat.slice(0, MAX_FLAT);
     return h(
       'div',
       { class: 'stack' },
+      unlistedNote,
       shown.length < flat.length &&
         h('div', { class: 'muted' }, t('flatCapped', { n: shown.length, total: flat.length })),
       h('div', { class: 'rows' }, ...shown.map((f) => row(f, 0, true))),
     );
   }
-  if (T.files.length === 0) return h('div', { class: 'empty' }, t('noFiles'));
+  if (T.files.length === 0 && T.ignoredDirs.length === 0) return h('div', { class: 'empty' }, t('noFiles'));
   return h(
     'div',
     { class: 'rows' },
-    ...treeNodes(buildTree(T.files), repo.path, (f, d) => row(f, d, false), true),
+    ...treeNodes(
+      buildTree(T.files, T.ignoredDirs, T.dirFiles),
+      repo.path,
+      (f, d) => row(f, d, false),
+      true,
+      0,
+      '',
+      (dir, retry) => {
+        // A failed folder is tried again only when the user opens it, never on each render.
+        if (T.dirFailed.has(dir) && !retry) return t('ignoredFailed');
+        void loadIgnoredDirs(T, [dir]);
+        return t('loading');
+      },
+    ),
   );
 }
 
@@ -1914,8 +2033,8 @@ function viewFiles(repo: RepoStatus): HTMLElement {
   if (T.note) root.append(h('div', { class: 'note warn' }, T.note));
   fill();
   root.append(listBox);
-  if (T.total > T.files.length)
-    root.append(h('div', { class: 'muted' }, t('treeCapped', { n: T.files.length, total: T.total })));
+  const tracked = T.files.filter((f) => !f.ignored).length;
+  if (T.total > tracked) root.append(h('div', { class: 'muted' }, t('treeCapped', { n: tracked, total: T.total })));
   root.append(h('div', { class: 'muted hint' }, t('filesNote')));
   return root;
 }
@@ -2367,6 +2486,7 @@ details > summary { list-style:none } summary::-webkit-details-marker { display:
 .stitle { font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 summary .cnt { margin-left:auto }
 .dir-row { user-select:none } .dir-row .cnt { margin-left:auto }
+.ign { opacity:.5 } .ign .rname { font-style:normal }
 /* schede */
 .tabs { display:flex; gap:2px; padding:0 8px; border-bottom:1px solid var(--line); flex:none }
 .tab { font:inherit; font-size:12.5px; background:none; border:0; color:var(--dim); padding:7px 8px 6px; cursor:pointer; border-bottom:2px solid transparent; display:inline-flex; gap:6px; align-items:center }

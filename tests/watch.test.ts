@@ -52,3 +52,48 @@ test('repo.wait answers as soon as a file is added to the open repo', async () =
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('repo.ignoredDir lists only folders git reports as ignored', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-ign-'));
+  const home = join(root, 'home');
+  const repo = join(root, 'area', 'app');
+  for (const dir of [home, repo]) {
+    mkdirSync(dir, { recursive: true });
+    git(dir, 'init', '-q');
+  }
+  writeFileSync(join(repo, '.gitignore'), 'deps/\n');
+  mkdirSync(join(repo, 'deps', 'pkg'), { recursive: true });
+  writeFileSync(join(repo, 'deps', 'pkg', 'index.js'), '');
+  mkdirSync(join(repo, 'src'));
+  writeFileSync(join(repo, 'src', 'a.ts'), '');
+  const host = mockHost();
+  host.respond('workspace.readContext', { workspaceId: 'w1', branch: 'main', displayName: 'main', terminals: [] });
+  host.respond('workspace.list', {
+    workspaces: [
+      { id: 'w1', kind: 'worktree', name: 'main', project: 'home', projectId: 'p1', path: home, branch: 'main', hostId: 'local' },
+    ],
+    truncated: false,
+  });
+  const w = await mountWorker(worker, { host });
+  try {
+    await w.request('repos.names', {});
+    const tree = (await w.request('repo.tree', { path: repo })) as { ignoredDirs: string[] };
+    assert.deepEqual(tree.ignoredDirs, ['deps']);
+    const listed = (await w.request('repo.ignoredDir', { path: repo, dirs: ['deps'] })) as {
+      files: Record<string, string[]>;
+      truncated: string[];
+    };
+    assert.deepEqual(listed, { files: { deps: ['deps/pkg/index.js'] }, truncated: [], skipped: [], failed: [] });
+    // A folder that is not ignored (or is gone) fails alone; the others are still listed.
+    const mixed = (await w.request('repo.ignoredDir', { path: repo, dirs: ['src', 'deps', 'gone'] })) as {
+      files: Record<string, string[]>;
+      failed: string[];
+    };
+    assert.deepEqual(mixed.files, { deps: ['deps/pkg/index.js'] });
+    assert.deepEqual(mixed.failed, ['src', 'gone']);
+    await assert.rejects(w.request('repo.ignoredDir', { path: repo, dirs: ['deps', '.git'] }));
+  } finally {
+    w.deactivate();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
