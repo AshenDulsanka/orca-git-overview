@@ -75,7 +75,7 @@ workspace of its own:
 
 `.orca-overview/` is added to git's local exclude file of the repo that holds the folder (for a linked
 worktree, the main repo's `info/exclude`), and git is asked to confirm it is ignored before anything is
-written; if it is not, nothing is written. The native Orca diff is skipped for these repos, because it would switch workspace.
+written; if it is not, or if git already tracks anything inside `.orca-overview/`, nothing is written. The native Orca diff is skipped for these repos, because it would switch workspace.
 
 ## Settings
 

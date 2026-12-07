@@ -238,6 +238,14 @@ test('ensureIgnored: repo root, linked worktree and subfolder all ignore .orca-o
     assert.equal(await ensureIgnored(sub), true);
     assert.equal(ignored(sub, '.orca-overview/x'), true);
 
+    // Something under .orca-overview is already tracked: refuse, a write could reach a commit.
+    const tr = join(root, 'tracked');
+    mkdirSync(join(tr, '.orca-overview', 'diffs'), { recursive: true });
+    sh(tr, 'init', '-q');
+    writeFileSync(join(tr, '.orca-overview', 'diffs', 'x.gitdiff'), 'tracked');
+    sh(tr, 'add', '-f', '--', '.orca-overview/diffs/x.gitdiff');
+    assert.equal(await ensureIgnored(tr), false);
+
     // No repo at all: nothing can be committed by mistake.
     const plain = join(root, 'plain');
     mkdirSync(plain);

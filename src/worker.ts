@@ -630,7 +630,7 @@ async function appendExclude(file: string, pattern: string): Promise<void> {
 /**
  * Makes git ignore `<base>/.orca-overview/` in the repo that holds `base`, whether `base` is a
  * repo root, a folder inside one or a linked worktree (its `info/exclude` lives in the main
- * repo's git folder), then checks that git really ignores it. True when ignored, or when `base`
+ * repo's git folder), then checks that git ignores it and tracks nothing in it. True when so, or when `base`
  * is in no repo at all (nothing could be committed by mistake). False otherwise: the caller
  * must not write there.
  */
@@ -647,7 +647,10 @@ export async function ensureIgnored(base: string): Promise<boolean> {
     await appendExclude(exclude, `/${prefix}${PREVIEW_DIR}/`);
     // Exit 0 = ignored. --no-index: the answer must not depend on what is in the index.
     await git(base, ['check-ignore', '-q', '--no-index', '--', `${PREVIEW_DIR}/probe`]);
-    return true;
+    // Ignore rules do not apply to tracked files: if anything under the folder is tracked, a
+    // write or a prune there could change what gets committed, so nothing is written at all.
+    const tracked = await git(base, ['ls-files', '-z', '--', PREVIEW_DIR]);
+    return tracked === '';
   } catch {
     return false;
   }
