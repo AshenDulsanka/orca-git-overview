@@ -1367,8 +1367,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('repo.ignoredDir', async ({ path, dir }) => {
     await assertRepo(path);
     assertRel(dir);
-    await assertInside(path, dir);
-    return listDir(join(path, dir), dir.replace(/[\\/]+$/, ''), MAX_IGNORED_DIR);
+    const rel = dir.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (rel.split('/').includes('.git')) throw new Error('invalid path');
+    // Only a folder git itself reports as ignored as a whole: never any folder of the repo.
+    const ign = await git(
+      path,
+      ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+      30_000,
+    );
+    if (!splitIgnored(ign).dirs.includes(rel)) throw new Error('not an ignored folder');
+    await assertInside(path, rel);
+    return listDir(join(path, rel), rel, MAX_IGNORED_DIR);
   });
 
   orca.panels.handle('file.diff', async ({ path, file, group }) => {

@@ -1675,6 +1675,8 @@ interface TreeNode<T> {
   ignored?: boolean;
   /** An ignored folder whose files are not listed yet: its path, loaded when opened. */
   pending?: string;
+  /** A folder git reports as ignored as a whole: path compaction stops here (stable open state). */
+  ignoredRoot?: boolean;
 }
 
 /** `ignoredDirs`: folders ignored as a whole; `dirFiles`: the files of those already opened. */
@@ -1697,6 +1699,7 @@ function buildTree<T extends FileEntry>(
   for (const dir of ignoredDirs) {
     const node = nodeAt(dir.split('/'));
     node.ignored = true;
+    node.ignoredRoot = true;
     const loaded = dirFiles?.get(dir);
     if (loaded) loaded.forEach(add);
     else node.pending = dir;
@@ -1717,7 +1720,7 @@ const countFiles = <T>(n: TreeNode<T>): number =>
 function mergedDir<T>(d: TreeNode<T>): { node: TreeNode<T>; name: string } {
   let node = d;
   let name = d.name;
-  while (node.files.length === 0 && node.dirs.size === 1) {
+  while (!node.ignoredRoot && node.files.length === 0 && node.dirs.size === 1) {
     node = [...node.dirs.values()][0];
     name += '/' + node.name;
   }
@@ -1936,11 +1939,31 @@ function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElem
   const all = [...T.files, ...[...T.dirFiles.values()].flat()];
   const flat = q ? all.filter((f) => f.path.toLowerCase().includes(q)) : all;
   if (q || S.fileView === 'flat') {
-    if (flat.length === 0) return h('div', { class: 'empty' }, t(q ? 'noFileMatch' : 'noFiles'));
+    // Ignored folders not opened yet are not listed: say so, and offer to open them here.
+    const unlisted = T.ignoredDirs.filter((d) => !T.dirFiles.has(d));
+    const unlistedNote =
+      unlisted.length > 0 &&
+      h(
+        'div',
+        { class: 'muted ign-note' },
+        t('ignoredUnlisted', { n: unlisted.length }),
+        ' ',
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: () => unlisted.forEach((d) => void loadIgnoredDir(T, d)),
+          },
+          t('ignoredList'),
+        ),
+      );
+    if (flat.length === 0)
+      return h('div', { class: 'stack' }, h('div', { class: 'empty' }, t(q ? 'noFileMatch' : 'noFiles')), unlistedNote);
     const shown = flat.slice(0, MAX_FLAT);
     return h(
       'div',
       { class: 'stack' },
+      unlistedNote,
       shown.length < flat.length &&
         h('div', { class: 'muted' }, t('flatCapped', { n: shown.length, total: flat.length })),
       h('div', { class: 'rows' }, ...shown.map((f) => row(f, 0, true))),
