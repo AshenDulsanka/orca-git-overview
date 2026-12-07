@@ -11,7 +11,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { basename, delimiter, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { OrcaWorkerApi } from 'orca/worker';
 import type { DiffPayload } from '../shared/diff';
@@ -186,16 +186,42 @@ async function isRepo(dir: string): Promise<boolean> {
   }
 }
 
-async function repoNames(root: string): Promise<string[]> {
-  if (!root) return [];
-  const entries = await readdir(root, { withFileTypes: true });
-  const names: string[] = [];
-  for (const e of entries) {
-    if (e.isDirectory() && !e.name.startsWith('.') && (await isRepo(join(root, e.name))))
-      names.push(e.name);
+/** A repo of its own: `.git` is a folder. A `.git` file marks a linked worktree, which is skipped. */
+async function isMainRepo(dir: string): Promise<boolean> {
+  try {
+    return (await stat(join(dir, '.git'))).isDirectory();
+  } catch {
+    return false;
   }
-  return names.sort();
 }
+
+/** How many folder levels below the scanned folder are searched (`area/group/repo`). */
+export const SCAN_DEPTH = 3;
+const SCAN_SKIP = new Set(['node_modules', 'vendor', 'dist', 'build']);
+
+/**
+ * Repos under `root`, as `/`-separated paths relative to it (`api`, `clients/web`), sorted.
+ * Searches up to `depth` levels, never inside a repo, never into hidden or dependency folders,
+ * and never through links (a junction or symlink could point anywhere).
+ */
+export async function findRepos(root: string, depth = SCAN_DEPTH): Promise<string[]> {
+  if (!root) return [];
+  const names: string[] = [];
+  const walk = async (dir: string, prefix: string, level: number): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.') || SCAN_SKIP.has(e.name)) continue;
+      const full = join(dir, e.name);
+      const rel = prefix + e.name;
+      if (await isMainRepo(full)) names.push(rel);
+      else if (level < depth) await walk(full, rel + '/', level + 1);
+    }
+  };
+  await walk(root, '', 1);
+  return names.sort((a, b) => a.localeCompare(b));
+}
+
+const repoNames = (root: string): Promise<string[]> => findRepos(root);
 
 type Ws = { id: string; kind: string; name: string; path: string; branch: string | null };
 type WsMatch = { ws: Ws; rel: string };
@@ -253,10 +279,11 @@ async function resolveRoot(
     if (pick.kind === 'ambiguous') return { root: fallback, source: 'ambiguous' };
     const ws = pick.kind === 'found' ? pick.ws : undefined;
     if (ws) {
-      if ((await repoNames(ws.path)).length > 0)
-        return { root: ws.path, source: `workspace:${ws.name}` };
+      // A repo workspace (a home repo): show every repo in the folder that holds it.
       if (await isRepo(ws.path))
         return { root: join(ws.path, '..'), source: `parent:${ws.name}` };
+      if ((await repoNames(ws.path)).length > 0)
+        return { root: ws.path, source: `workspace:${ws.name}` };
     }
   } catch {
     // niente contesto: si usa il setting
@@ -563,6 +590,72 @@ export function parseNumstatZ(out: string): Map<string, [number | null, number |
   return stats;
 }
 
+export const PREVIEW_DIR = '.orca-overview';
+
+/**
+ * Path segments, under `.orca-overview/`, of a file copy or diff preview of a repo outside the
+ * active workspace: keyed by repo and full relative path, so two repos never share one.
+ */
+export function outsidePath(
+  kind: 'files' | 'diffs',
+  repo: string,
+  file: string,
+  ext = '',
+): string[] {
+  const parts = [kind, ...repo.split('/'), ...file.split('/')];
+  parts[parts.length - 1] += ext;
+  return parts;
+}
+
+/** Creates `parts` under `dir`, one real folder at a time: never follows a link. Null if one is a link or a file. */
+export async function safeDirs(dir: string, parts: string[]): Promise<string | null> {
+  let cur = dir;
+  for (const p of parts) {
+    cur = join(cur, p);
+    const s = await lstat(cur).catch(() => null);
+    if (!s) await mkdir(cur);
+    else if (s.isSymbolicLink() || !s.isDirectory()) return null;
+  }
+  return cur;
+}
+
+/** Aggiunge `pattern` al file di exclude (solo locale, mai versionato) se manca. */
+async function appendExclude(file: string, pattern: string): Promise<void> {
+  const current = await readFile(file, 'utf8').catch(() => '');
+  if (current.split(/\r?\n/).includes(pattern)) return;
+  await mkdir(dirname(file), { recursive: true });
+  await appendFile(file, `${current && !current.endsWith('\n') ? '\n' : ''}${pattern}\n`);
+}
+
+/**
+ * Makes git ignore `<base>/.orca-overview/` in the repo that holds `base`, whether `base` is a
+ * repo root, a folder inside one or a linked worktree (its `info/exclude` lives in the main
+ * repo's git folder), then checks that git ignores it and tracks nothing in it. True when so, or when `base`
+ * is in no repo at all (nothing could be committed by mistake). False otherwise: the caller
+ * must not write there.
+ */
+export async function ensureIgnored(base: string): Promise<boolean> {
+  let prefix: string;
+  try {
+    prefix = (await git(base, ['rev-parse', '--show-prefix'])).trim();
+  } catch (e) {
+    return /not a git repository/i.test(String((e as Error).message));
+  }
+  try {
+    let exclude = (await git(base, ['rev-parse', '--git-path', 'info/exclude'])).trim();
+    if (!isAbsolute(exclude)) exclude = join(base, exclude);
+    await appendExclude(exclude, `/${prefix}${PREVIEW_DIR}/`);
+    // Exit 0 = ignored. --no-index: the answer must not depend on what is in the index.
+    await git(base, ['check-ignore', '-q', '--no-index', '--', `${PREVIEW_DIR}/probe`]);
+    // Ignore rules do not apply to tracked files: if anything under the folder is tracked, a
+    // write or a prune there could change what gets committed, so nothing is written at all.
+    const tracked = await git(base, ['ls-files', '-z', '--', PREVIEW_DIR]);
+    return tracked === '';
+  } catch {
+    return false;
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   /** Traduttore nella lingua scelta nel setting `language` (auto = lingua del sistema). */
   const translator = async (): Promise<Translate> =>
@@ -574,14 +667,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     );
 
   // Repo noti (figli della cartella scansionata): ogni handler rifiuta path che non ne fanno parte.
-  const known = new Set<string>();
+  /** Path of each known repo -> its name (path relative to the scanned folder, `/`-separated). */
+  const known = new Map<string, string>();
+  const repoName = (path: string): string => known.get(path) ?? basename(path);
   async function assertRepo(path: string): Promise<string> {
     if (typeof path !== 'string' || !isAbsolute(path))
       throw new Error('invalid repository');
     if (!known.has(path)) {
       const { root } = await resolveRoot(orca);
       known.clear();
-      for (const n of await repoNames(root)) known.add(join(root, n));
+      for (const n of await repoNames(root)) known.set(join(root, n), n);
     }
     if (!known.has(path)) throw new Error('invalid repository');
     return path;
@@ -616,7 +711,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { root, source } = await resolveRoot(orca);
     const names = await repoNames(root);
     known.clear();
-    for (const n of names) known.add(join(root, n));
+    for (const n of names) known.set(join(root, n), n);
     return {
       root,
       source,
@@ -721,19 +816,110 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** `editor.open` vuole percorsi relativi al workspace: antepone la sottocartella del repo. */
-  const inWorkspace = (m: WsMatch, file: string): string =>
-    m.rel ? `${m.rel}/${file}` : file;
+  const inWorkspace = (m: { rel: string }, file: string): string =>
+    m.rel ? `${m.rel.split(sep).join('/')}/${file}` : file;
+
+  /**
+   * Where a repo's diff previews and file copies are written, and which workspace opens them.
+   * - The active workspace holds the repo: inside the repo, as before.
+   * - The active workspace does not (a home repo next to it): inside the active workspace, so the
+   *   user never leaves it and the repo needs no Orca workspace of its own (`outside`).
+   * - No active workspace: the workspace that holds the repo, as before.
+   */
+  interface Spot {
+    ws: Ws;
+    /** Folder that gets `.orca-overview/`. */
+    base: string;
+    /** `editor.open` path of `base`, relative to `ws`. */
+    rel: string;
+    outside: boolean;
+  }
+
+  async function spotFor(repoPath: string): Promise<Spot | null> {
+    const active = await pickActive(orca).catch(() => null);
+    if (active?.kind === 'found') {
+      const r = relative(active.ws.path, repoPath);
+      if (!r.startsWith('..') && !isAbsolute(r))
+        return { ws: active.ws, base: repoPath, rel: r, outside: false };
+      return { ws: active.ws, base: active.ws.path, rel: '', outside: true };
+    }
+    const m = await findWorkspace(repoPath);
+    return m ? { ws: m.ws, base: repoPath, rel: m.rel, outside: false } : null;
+  }
+
+  const MAX_VIEW_BYTES = 5 << 20;
+
+  /**
+   * Opens a repo file in the central editor. Inside the active workspace: the file itself.
+   * Outside it: a copy in the active workspace (edits to the copy never reach the repo).
+   */
+  async function openRepoFile(
+    repoPath: string,
+    file: string,
+  ): Promise<{ opened: boolean; reason?: OpenFailure }> {
+    assertRel(file);
+    const spot = await spotFor(repoPath);
+    if (!spot) return { opened: false, reason: 'no-workspace' };
+    if (!spot.outside) {
+      await orca.host.call('workspace.open', { workspaceId: spot.ws.id });
+      await orca.host.call('editor.open', {
+        workspaceId: spot.ws.id,
+        path: inWorkspace(spot, file),
+      });
+      return { opened: true };
+    }
+    // Repo non fidato: il file (o una sua cartella) può essere un link che esce dal repo.
+    await assertInside(repoPath, file);
+    const src = join(repoPath, file);
+    const st = await stat(src).catch(() => null);
+    if (!st?.isFile()) return { opened: false, reason: 'not-file' };
+    if (st.size > MAX_VIEW_BYTES) return { opened: false, reason: 'too-large' };
+    const dir = await previewDir(spot);
+    if (typeof dir !== 'string') return { opened: false, reason: dir.reason };
+    const parts = outsidePath('files', repoName(repoPath), file);
+    const folder = await safeDirs(dir, parts.slice(0, -1));
+    if (!folder) return { opened: false, reason: 'preview-dir-unsafe' };
+    const target = join(folder, parts[parts.length - 1]);
+    const old = await lstat(target).catch(() => null);
+    if (old && !old.isFile()) return { opened: false, reason: 'preview-dir-unsafe' };
+    await writeAtomic(target, await readFile(src));
+    await orca.host.call('workspace.open', { workspaceId: spot.ws.id });
+    await orca.host.call('editor.open', {
+      workspaceId: spot.ws.id,
+      path: inWorkspace(spot, `${PREVIEW_DIR}/${parts.join('/')}`),
+    });
+    return { opened: true };
+  }
+
+  /** File temporaneo + rename: sostituisce la voce invece di seguire un eventuale symlink. */
+  async function writeAtomic(file: string, data: string | Buffer): Promise<void> {
+    const tmp = `${file}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+    try {
+      await writeFile(tmp, data, { flag: 'wx' });
+      await rename(tmp, file);
+    } catch (e) {
+      await rm(tmp, { force: true });
+      throw e;
+    }
+  }
 
   orca.panels.handle('file.open', async ({ repoPath, file }) => {
     await assertRepo(repoPath);
-    assertRel(file);
-    const m = await showWorkspace(repoPath);
-    if (!m) return { opened: false };
-    await orca.host.call('editor.open', {
-      workspaceId: m.ws.id,
-      path: inWorkspace(m, file),
-    });
-    return { opened: true };
+    return openRepoFile(repoPath, file);
+  });
+
+  const MAX_TREE = 20_000;
+
+  orca.panels.handle('repo.tree', async ({ path }) => {
+    await assertRepo(path);
+    // -z: percorsi mai quotati. Tracciati più i nuovi non ignorati, come l'albero dell'editor.
+    const out = await git(
+      path,
+      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+      30_000,
+    );
+    const all = [...new Set(out.split('\0').filter(Boolean))].sort();
+    return { files: all.slice(0, MAX_TREE), total: all.length };
   });
 
   orca.panels.handle('file.diff', async ({ path, file, group }) => {
@@ -747,51 +933,63 @@ export default function activate(orca: OrcaWorkerApi): void {
    * guarda. Lo stesso nome file nel repo riusa (e aggiorna) il tab; file diversi aprono tab diversi.
    */
   const previewName = (file: string): string => `${basename(file)}.gitdiff`;
-  const PREVIEW_DIR = '.orca-overview';
   const MAX_PREVIEWS = 20;
 
-  /** Aggiunge `pattern` a `.git/info/exclude` (solo locale, mai versionato) se manca. */
-  async function excludeFromGit(gitDir: string, pattern: string): Promise<void> {
-    const file = join(gitDir, 'info', 'exclude');
-    const current = await readFile(file, 'utf8').catch(() => '');
-    if (current.split('\n').includes(pattern)) return;
-    await mkdir(join(gitDir, 'info'), { recursive: true });
-    await appendFile(
-      file,
-      `${current && !current.endsWith('\n') ? '\n' : ''}${pattern}\n`,
-    );
-  }
-
-  /** Tiene gli ultimi `MAX_PREVIEWS` file `.gitdiff` (per data di modifica) e rimuove gli altri. */
-  async function pruneOldPreviews(dir: string): Promise<void> {
+  /** Tiene gli ultimi `MAX_PREVIEWS` file `.gitdiff` (per data di modifica, sotto `dir`) e rimuove gli altri. */
+  async function pruneOldPreviews(dir: string, deep: boolean): Promise<void> {
     const found: { path: string; mtime: number }[] = [];
-    for (const f of await readdir(dir)) {
-      if (!f.endsWith('.gitdiff')) continue;
-      const st = await lstat(join(dir, f)).catch(() => null);
-      if (st?.isFile()) found.push({ path: join(dir, f), mtime: st.mtimeMs });
-    }
+    const walk = async (d: string): Promise<void> => {
+      for (const e of await readdir(d, { withFileTypes: true })) {
+        const full = join(d, e.name);
+        if (e.isDirectory() && deep) await walk(full);
+        else if (e.isFile() && e.name.endsWith('.gitdiff')) {
+          const st = await lstat(full).catch(() => null);
+          if (st?.isFile()) found.push({ path: full, mtime: st.mtimeMs });
+        }
+      }
+    };
+    await walk(dir);
     found.sort((a, b) => b.mtime - a.mtime);
     for (const old of found.slice(MAX_PREVIEWS)) await rm(old.path, { force: true });
   }
 
-  /** Scrive il diff nel file di anteprima e lo apre nel tab centrale del workspace del repo. */
-  async function showPreview(
-    path: string,
-    m: WsMatch,
-    payload: Omit<DiffPayload, 'lang'>,
-  ): Promise<{ opened: boolean; reason?: OpenFailure }> {
-    const gitDir = join(path, '.git');
-    if (!(await stat(gitDir)).isDirectory())
-      return { opened: false, reason: 'git-not-dir' };
+  /**
+   * `.orca-overview/` of the spot, created if missing, after making sure git ignores it (see
+   * `ensureIgnored`). A failure reason if it is a link, not a folder, or cannot be ignored.
+   */
+  async function previewDir(spot: Spot): Promise<string | { reason: OpenFailure }> {
     // Fuori da `.git`: il watcher di Orca ignora quella cartella, quindi un tab già aperto
-    // non vedrebbe le riscritture. La cartella è esclusa da git via `.git/info/exclude`.
-    const dir = join(path, PREVIEW_DIR);
-    await excludeFromGit(gitDir, `/${PREVIEW_DIR}/`);
+    // non vedrebbe le riscritture.
+    if (!(await ensureIgnored(spot.base))) return { reason: 'not-ignored' };
+    const dir = join(spot.base, PREVIEW_DIR);
     // Repo non fidato: `.orca-overview` versionata come symlink punterebbe fuori dal repo.
     const dirStat = await lstat(dir).catch(() => null);
     if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory()))
-      return { opened: false, reason: 'preview-dir-unsafe' };
+      return { reason: 'preview-dir-unsafe' };
     if (!dirStat) await mkdir(dir, { recursive: true });
+    return dir;
+  }
+
+  /**
+   * Scrive il diff nel file di anteprima e lo apre nel tab centrale (vedi `spotFor`). For a repo
+   * outside the active workspace the preview is keyed by repo and full path (`outsidePath`), so
+   * the same file name in two repos never shares a preview.
+   */
+  async function showPreview(
+    spot: Spot,
+    repoPath: string,
+    payload: Omit<DiffPayload, 'lang'>,
+  ): Promise<{ opened: boolean; reason?: OpenFailure }> {
+    // Nel repo stesso serve una `.git` vera.
+    if (!spot.outside && !(await isMainRepo(spot.base)))
+      return { opened: false, reason: 'git-not-dir' };
+    const base = await previewDir(spot);
+    if (typeof base !== 'string') return { opened: false, reason: base.reason };
+    const parts = spot.outside
+      ? outsidePath('diffs', repoName(repoPath), payload.file, '.gitdiff')
+      : [previewName(payload.file)];
+    const dir = await safeDirs(base, parts.slice(0, -1));
+    if (!dir) return { opened: false, reason: 'preview-dir-unsafe' };
     // Temporanei lasciati da un rename fallito (antivirus su Windows, disco pieno): oltre 1 h si tolgono.
     for (const f of await readdir(dir)) {
       if (!f.includes('.gitdiff.') || !f.endsWith('.tmp')) continue;
@@ -799,8 +997,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (st && Date.now() - st.mtimeMs > 3_600_000)
         await rm(join(dir, f), { force: true });
     }
-    const name = previewName(payload.file);
-    const file = join(dir, name);
+    const file = join(dir, parts[parts.length - 1]);
     const fileStat = await lstat(file).catch(() => null);
     if (fileStat && !fileStat.isFile())
       return { opened: false, reason: 'preview-dir-unsafe' };
@@ -809,23 +1006,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.settings.get('language'),
       Intl.DateTimeFormat().resolvedOptions().locale,
     );
-    // File temporaneo + rename: sostituisce la voce invece di seguire un eventuale symlink.
-    const tmp = join(
-      dir,
-      `${name}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+    await writeAtomic(file, JSON.stringify({ ...payload, lang }));
+    // mai fatale: il diff è già scritto
+    await pruneOldPreviews(spot.outside ? join(base, 'diffs') : base, spot.outside).catch(
+      () => undefined,
     );
-    try {
-      await writeFile(tmp, JSON.stringify({ ...payload, lang }), { flag: 'wx' });
-      await rename(tmp, file);
-    } catch (e) {
-      await rm(tmp, { force: true });
-      throw e;
-    }
-    await pruneOldPreviews(dir).catch(() => undefined); // mai fatale: il diff è già scritto
-    await orca.host.call('workspace.open', { workspaceId: m.ws.id });
+    await orca.host.call('workspace.open', { workspaceId: spot.ws.id });
     await orca.host.call('editor.open', {
-      workspaceId: m.ws.id,
-      path: inWorkspace(m, `${PREVIEW_DIR}/${name}`),
+      workspaceId: spot.ws.id,
+      path: inWorkspace(spot, `${PREVIEW_DIR}/${parts.join('/')}`),
     });
     return { opened: true };
   }
@@ -835,20 +1024,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     async ({ path, file, group, engine, hash, origFile }) => {
       await assertRepo(path);
       assertRel(file);
-      const ws = await findWorkspace(path);
-      if (!ws) return { opened: false, reason: 'no-workspace' as const };
+      const spot = await spotFor(path);
+      if (!spot) return { opened: false, reason: 'no-workspace' as const };
       if (hash) {
         const { diff, truncated } = await cappedDiff(
           path,
           commitDiffArgs(hash, file, origFile),
         );
-        return showPreview(path, ws, { title: hash.slice(0, 10), file, diff, truncated });
+        return showPreview(spot, path, { title: hash.slice(0, 10), file, diff, truncated });
       }
-      if (engine === 'native' && (await nativeDiff(path, file, group)) === 'ok')
+      // Il diff nativo vive nel workspace del repo: fuori dal workspace attivo lo farebbe cambiare.
+      if (
+        engine === 'native' &&
+        !spot.outside &&
+        (await nativeDiff(path, file, group)) === 'ok'
+      )
         return { opened: true };
       if (group === 'untracked') await assertInside(path, file);
       const { diff, truncated } = await cappedDiff(path, diffArgs(file, group));
-      return showPreview(path, ws, { title: group, file, diff, truncated });
+      return showPreview(spot, path, { title: group, file, diff, truncated });
     },
   );
 

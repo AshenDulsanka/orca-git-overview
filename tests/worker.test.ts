@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  findRepos,
+  ensureIgnored,
+  outsidePath,
   assertHash,
   assertRel,
   capDiff,
@@ -159,4 +166,101 @@ test('capDiff: sotto il limite non tronca, sopra sì e lo segnala', () => {
   const big = capDiff('x'.repeat(400_001));
   assert.equal(big.truncated, true);
   assert.equal(big.diff.length, 400_000);
+});
+
+test('findRepos: repos up to three levels deep, never inside a repo, links and worktrees skipped', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-'));
+  try {
+    const repo = (rel: string) => mkdirSync(join(root, rel, '.git'), { recursive: true });
+    repo('personal-home');
+    repo('accessarche/order-mate');
+    repo('accessarche/order-mate/nested'); // inside a repo: not listed
+    repo('a/b/deep');
+    repo('a/b/c/too-deep'); // fourth level: not listed
+    repo('.hidden/x');
+    repo('node_modules/pkg');
+    mkdirSync(join(root, 'misc/worktree'), { recursive: true });
+    writeFileSync(join(root, 'misc/worktree/.git'), 'gitdir: elsewhere'); // linked worktree
+    try {
+      symlinkSync(join(root, 'accessarche'), join(root, 'link'), 'junction');
+    } catch {
+      /* links not allowed here: nothing to check */
+    }
+    assert.deepEqual(await findRepos(root), [
+      'a/b/deep',
+      'accessarche/order-mate',
+      'personal-home',
+    ]);
+    assert.deepEqual(await findRepos(''), []);
+    assert.deepEqual(await findRepos(join(root, 'missing')), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const sh = (cwd: string, ...args: string[]): string =>
+  execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+/** True when git reports the path as ignored (check-ignore exits 0). */
+const ignored = (cwd: string, path: string): boolean => {
+  try {
+    sh(cwd, 'check-ignore', '-q', '--no-index', '--', path);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('ensureIgnored: repo root, linked worktree and subfolder all ignore .orca-overview; no repo is fine', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-overview-ign-'));
+  try {
+    const main = join(root, 'main');
+    mkdirSync(main);
+    sh(main, 'init', '-q');
+    sh(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    assert.equal(ignored(main, '.orca-overview/x'), false);
+    assert.equal(await ensureIgnored(main), true);
+    assert.equal(ignored(main, '.orca-overview/files/a/b.ts'), true);
+
+    // Linked worktree: .git is a file, the exclude lives in the main repo's git folder.
+    const wt = join(root, 'wt');
+    sh(main, 'worktree', 'add', '-q', '--detach', wt);
+    assert.equal(await ensureIgnored(wt), true);
+    assert.equal(ignored(wt, '.orca-overview/diffs/r/x.gitdiff'), true);
+    writeFileSync(join(wt, 'tracked.txt'), 'x');
+    mkdirSync(join(wt, '.orca-overview'));
+    writeFileSync(join(wt, '.orca-overview', 'copy.ts'), 'x');
+    assert.equal(sh(wt, 'status', '--porcelain', '--untracked-files=all'), '?? tracked.txt');
+
+    // A folder workspace inside a repo: the pattern is anchored at that folder.
+    const sub = join(main, 'sub');
+    mkdirSync(sub);
+    assert.equal(await ensureIgnored(sub), true);
+    assert.equal(ignored(sub, '.orca-overview/x'), true);
+
+    // Something under .orca-overview is already tracked: refuse, a write could reach a commit.
+    const tr = join(root, 'tracked');
+    mkdirSync(join(tr, '.orca-overview', 'diffs'), { recursive: true });
+    sh(tr, 'init', '-q');
+    writeFileSync(join(tr, '.orca-overview', 'diffs', 'x.gitdiff'), 'tracked');
+    sh(tr, 'add', '-f', '--', '.orca-overview/diffs/x.gitdiff');
+    assert.equal(await ensureIgnored(tr), false);
+
+    // No repo at all: nothing can be committed by mistake.
+    const plain = join(root, 'plain');
+    mkdirSync(plain);
+    assert.equal(await ensureIgnored(plain), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('outsidePath: keyed by repo and full path, so the same file name in two repos never collides', () => {
+  const a = outsidePath('diffs', 'accessarche/order-mate', 'src/index.ts', '.gitdiff');
+  const b = outsidePath('diffs', 'xentrika/blog-site', 'src/index.ts', '.gitdiff');
+  const c = outsidePath('diffs', 'accessarche/order-mate', 'lib/index.ts', '.gitdiff');
+  assert.deepEqual(a, ['diffs', 'accessarche', 'order-mate', 'src', 'index.ts.gitdiff']);
+  assert.notDeepEqual(a, b);
+  assert.notDeepEqual(a, c);
+  assert.deepEqual(outsidePath('files', 'r', 'a/b.md'), ['files', 'r', 'a', 'b.md']);
 });
