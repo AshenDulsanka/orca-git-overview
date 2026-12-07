@@ -366,10 +366,55 @@ function saveView(): void {
   }, 250);
 }
 
+let watchToken = 0;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Without a folder watcher (unsupported here), how often the open repo is checked instead. */
+const POLL_FALLBACK_MS = 10_000;
+
+/** What is on screen for the open repo, loaded again: status, Changes, Files, Graph, Search. */
+function reloadOpenRepo(path: string): void {
+  if (S.selected !== path) return;
+  void refresh(); // stato dei repo, Changes, e Files/Graph se aperti (vedi refreshOnce)
+  if (S.tab === 'search' && S.searchQuery.trim()) void runSearch(path, true);
+  if (S.tab === 'branches' || S.tab === 'graph')
+    void req('repo.branches', { path })
+      .then((b) => {
+        if (S.selected !== path) return;
+        S.branches = b.branches;
+        render();
+      })
+      .catch(() => undefined);
+}
+
+/**
+ * Keeps the open repo's view in step with its files: long-polls `repo.wait`, which answers as soon
+ * as something in the repo changes. Ends when another repo is opened or the list is shown.
+ */
+async function watchLoop(path: string): Promise<void> {
+  const token = ++watchToken;
+  const live = () => token === watchToken && S.selected === path;
+  let version: number | undefined;
+  while (live()) {
+    try {
+      const r = await req('repo.wait', version === undefined ? { path } : { path, version }, 40_000);
+      if (!live()) return;
+      if (r.changed) reloadOpenRepo(path);
+      version = r.version;
+      if (!r.watching) {
+        await sleep(POLL_FALLBACK_MS);
+        if (live()) reloadOpenRepo(path);
+      }
+    } catch {
+      await sleep(3_000); // worker restarting: try again shortly
+    }
+  }
+}
+
 async function select(path: string): Promise<void> {
   resetDetail(path);
   saveView();
   render();
+  void watchLoop(path);
   void loadFiles(path);
   if (S.tab === 'graph') void loadGraph(path);
   if (S.tab === 'files') void loadTree(path);

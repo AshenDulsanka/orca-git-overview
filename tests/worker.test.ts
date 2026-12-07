@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   findRepos,
+  isRelevantChange,
   GREP_COLORS,
   parseGrep,
   ensureIgnored,
@@ -322,4 +323,11 @@ test('parseGrep: real git grep output with the plugin flags, despite other colou
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('isRelevantChange: file edits and git state count; git objects, previews and node_modules do not', () => {
+  for (const yes of ['src/a.ts', 'README.md', '.git/index', '.git/HEAD', '.git\refs\heads\main', '.git/FETCH_HEAD', '.git/packed-refs', '.github/ci.yml', null, ''])
+    assert.equal(isRelevantChange(yes), true, String(yes));
+  for (const no of ['.git/objects/ab/cdef', '.git/logs/HEAD', '.git/index.lock', '.orca-overview/files/x.ts', 'node_modules/pkg/index.js', 'node_modules'])
+    assert.equal(isRelevantChange(no), false, no);
 });
