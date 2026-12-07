@@ -8,6 +8,7 @@ import {
   type Lang,
   type Translate,
 } from '../shared/i18n';
+import { fileIconId, folderIconId, type IconTheme } from '../shared/icons';
 import { branchGroups, dirtyCount, fetchReport, summarize } from '../shared/summary';
 import type {
   Branch,
@@ -89,6 +90,7 @@ const S = {
   /** Percorsi dei repo con un fetch in corso (spinner sulla riga). */
   fetching: new Set<string>(),
   onlyDirty: false,
+  repoFilter: '',
   tab: 'changes' as Tab,
   selected: null as string | null,
   files: [] as ChangedFile[],
@@ -213,6 +215,13 @@ const ICONS = {
     'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3',
   file: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5',
   history: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2',
+  back: 'M19 12H5M12 19l-7-7 7-7',
+  chevron: 'M9 6l6 6-6 6',
+  chevronDown: 'M6 9l6 6 6-6',
+  check: 'M20 6L9 17l-5-5',
+  branch: 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9',
+  filter: 'M22 3H2l8 9.46V19l4 2v-8.54z',
+  folder: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z',
 } as const;
 
 /** Pulsante solo icona: il testo vive nel tooltip (`title`) e in `aria-label`. */
@@ -257,9 +266,16 @@ async function refresh(): Promise<void> {
   }
 }
 
+let emptyRetries = 0;
+
 async function refreshOnce(): Promise<void> {
   try {
     const a = await req('repos.list');
+    // Right after a reload Orca may not know the active workspace yet: try again a few times.
+    if (!a.root && emptyRetries < 5) {
+      emptyRetries++;
+      setTimeout(() => void refresh(), 800);
+    } else if (a.root) emptyRetries = 0;
     // Gruppo diverso (cambio workspace): note e fetch del gruppo precedente non valgono più.
     if (S.root && S.root !== a.root) S.note = '';
     S.repos = a.repos;
@@ -328,7 +344,7 @@ function saveView(): void {
   saveTimer = window.setTimeout(() => {
     void orca.storage.set('view', {
       selected: S.selected,
-      scroll: app.scrollTop,
+      scroll: scrollMemo.get('list') ?? 0,
       closed: [...S.closed],
     });
   }, 250);
@@ -652,6 +668,8 @@ const repoState = (r: RepoStatus): RepoState =>
           ? 'info'
           : 'ok';
 
+const STATE_RANK: Record<RepoState, number> = { ok: 0, info: 1, warn: 2, danger: 3, err: 4 };
+
 const pill = (label: string, cls: string, title: string): HTMLElement =>
   h('span', { class: `pill ${cls}`, title }, label);
 
@@ -679,6 +697,7 @@ function section(
   content: Node,
   openByDefault = true,
   count?: number,
+  icon?: Node,
 ): HTMLElement {
   const toggled = S.closed.has(key);
   const d = h(
@@ -687,6 +706,7 @@ function section(
     h(
       'summary',
       {},
+      icon,
       h('span', { class: 'stitle' }, title),
       count !== undefined && h('span', { class: 'cnt' }, String(count)),
     ),
@@ -700,76 +720,336 @@ function section(
   return d;
 }
 
-function repoRow(r: RepoStatus): HTMLElement {
+// ---- icone dei file: dal tema di icone installato in Orca (Material), via worker
+let iconThemes: { dark: IconTheme | null; light: IconTheme | null } | null = null;
+const iconData = new Map<string, string>();
+const iconWanted = new Set<string>();
+let iconTimer: number | undefined;
+
+const themeNow = (): IconTheme | null =>
+  !iconThemes
+    ? null
+    : document.documentElement.dataset.theme === 'light'
+      ? (iconThemes.light ?? iconThemes.dark)
+      : (iconThemes.dark ?? iconThemes.light);
+
+/** Chiede in un colpo solo le immagini mancanti e le assegna a ogni <img> che le aspetta. */
+function requestIcons(): void {
+  if (iconTimer !== undefined) return;
+  iconTimer = window.setTimeout(async () => {
+    iconTimer = undefined;
+    const ids = [...iconWanted].filter((id) => !iconData.has(id)).slice(0, 200);
+    iconWanted.clear();
+    if (!ids.length) return;
+    try {
+      const r = await req('icons.get', { ids });
+      for (const [id, url] of Object.entries(r.icons)) {
+        iconData.set(id, url);
+        for (const img of document.querySelectorAll<HTMLImageElement>('img[data-icon]'))
+          if (img.dataset.icon === id) img.src = url;
+      }
+    } catch {
+      /* senza icone: restano i segnaposto */
+    }
+  }, 0);
+}
+
+function svgIcon(name: keyof typeof ICONS, cls = 'ico'): HTMLElement {
+  const s = h('span', { class: cls, 'aria-hidden': 'true' });
+  s.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS[name]}"/></svg>`;
+  return s;
+}
+
+/** Icona del tema (Material) se c'è, altrimenti l'icona a tratto `fallback`. */
+function themedIcon(id: string | null, fallback: keyof typeof ICONS): HTMLElement {
+  if (!id) return svgIcon(fallback, 'ticon');
+  const img = h('img', { class: 'ticon', alt: '', draggable: 'false', 'data-icon': id });
+  const src = iconData.get(id);
+  if (src) img.src = src;
+  else {
+    iconWanted.add(id);
+    requestIcons();
+  }
+  return img;
+}
+
+const fileIcon = (path: string): HTMLElement => {
+  const T = themeNow();
+  return themedIcon(T ? fileIconId(T, path) : null, 'file');
+};
+const folderIcon = (name: string, open: boolean): HTMLElement => {
+  const T = themeNow();
+  return themedIcon(T ? folderIconId(T, name.split('/').pop() ?? name, open) : null, 'folder');
+};
+
+// ---- menu a tendina proprio: i colori seguono il tema di Orca (il <select> nativo no)
+interface DdOption {
+  value: string;
+  label: string;
+  hint?: string;
+}
+
+let popover: { el: HTMLElement; anchor: HTMLElement } | null = null;
+
+function closePopover(focusAnchor = false): void {
+  if (!popover) return;
+  const { el, anchor } = popover;
+  popover = null;
+  el.remove();
+  document.removeEventListener('pointerdown', onOutside, true);
+  window.removeEventListener('resize', onWinChange);
+  if (focusAnchor) anchor.focus();
+}
+function onOutside(e: Event): void {
+  if (popover && !popover.el.contains(e.target as Node) && !popover.anchor.contains(e.target as Node))
+    closePopover();
+}
+const onWinChange = (): void => closePopover();
+
+function dropdown(o: {
+  label: string;
+  value: string;
+  options: DdOption[];
+  onChange: (value: string) => void;
+  search?: boolean;
+  icon?: Node;
+  cls?: string;
+}): HTMLElement {
+  const cur = o.options.find((x) => x.value === o.value);
+  const b = h(
+    'button',
+    {
+      type: 'button',
+      class: 'dd ' + (o.cls ?? ''),
+      title: o.label,
+      'aria-label': o.label,
+      'aria-haspopup': 'listbox',
+    },
+    o.icon,
+    h('span', { class: 'dd-label' }, cur?.label ?? o.value),
+    svgIcon('chevronDown', 'ico dd-chev'),
+  );
+  const open = () => (popover?.anchor === b ? closePopover() : openDropdown(b, o));
+  b.addEventListener('click', open);
+  b.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (popover?.anchor !== b) openDropdown(b, o);
+    }
+  });
+  return b;
+}
+
+function openDropdown(
+  anchor: HTMLElement,
+  o: { label: string; value: string; options: DdOption[]; onChange: (v: string) => void; search?: boolean },
+): void {
+  closePopover();
+  let shown = o.options;
+  let active = Math.max(0, shown.findIndex((x) => x.value === o.value));
+  const list = h('div', { class: 'pop-list', role: 'listbox', 'aria-label': o.label });
+  const choose = (x: DdOption) => {
+    closePopover(true);
+    if (x.value !== o.value) o.onChange(x.value);
+  };
+  const draw = () => {
+    list.replaceChildren(
+      ...(shown.length
+        ? shown.map((x, i) => {
+            const item = h(
+              'div',
+              {
+                class: 'pop-item' + (x.value === o.value ? ' sel' : '') + (i === active ? ' act' : ''),
+                role: 'option',
+                'aria-selected': x.value === o.value ? 'true' : 'false',
+              },
+              svgIcon('check', 'ico pop-check'),
+              h('span', { class: 'pop-label' }, x.label),
+              x.hint && h('span', { class: 'pop-hint' }, x.hint),
+            );
+            item.addEventListener('pointerdown', (e) => e.preventDefault());
+            item.addEventListener('click', () => choose(x));
+            item.addEventListener('pointermove', () => {
+              if (active !== i) {
+                active = i;
+                for (const [j, el] of [...list.children].entries())
+                  el.classList.toggle('act', j === i);
+              }
+            });
+            return item;
+          })
+        : [h('div', { class: 'pop-empty' }, t('noMatch'))]),
+    );
+    (list.children[active] as HTMLElement | undefined)?.scrollIntoView({ block: 'nearest' });
+  };
+  const input = o.search
+    ? h('input', {
+        type: 'search',
+        class: 'pop-search',
+        placeholder: t('filterList'),
+        'aria-label': t('filterList'),
+      })
+    : null;
+  input?.addEventListener('input', () => {
+    const q = input.value.trim().toLowerCase();
+    shown = q ? o.options.filter((x) => x.label.toLowerCase().includes(q)) : o.options;
+    active = 0;
+    draw();
+  });
+  const pop = h('div', { class: 'pop', tabindex: -1 }, input, list);
+  pop.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!shown.length) return;
+      active = (active + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length;
+      draw();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (shown[active]) choose(shown[active]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closePopover(true);
+    } else if (e.key === 'Tab') closePopover();
+  });
+  document.body.append(pop);
+  const r = anchor.getBoundingClientRect();
+  const below = window.innerHeight - r.bottom - 8;
+  const above = r.top - 8;
+  const up = below < 180 && above > below;
+  pop.style.minWidth = `${Math.max(r.width, 180)}px`;
+  pop.style.maxHeight = `${Math.max(120, Math.min(360, up ? above : below))}px`;
+  pop.style.left = `${Math.max(4, Math.min(r.left, window.innerWidth - pop.offsetWidth - 4))}px`;
+  if (up) pop.style.bottom = `${window.innerHeight - r.top + 4}px`;
+  else pop.style.top = `${r.bottom + 4}px`;
+  popover = { el: pop, anchor };
+  draw();
+  document.addEventListener('pointerdown', onOutside, true);
+  window.addEventListener('resize', onWinChange);
+  (input ?? pop).focus();
+}
+
+// ---- elenco dei repo, raggruppati per cartella (`area/repo`)
+interface RepoGroup {
+  name: string;
+  path: string;
+  groups: Map<string, RepoGroup>;
+  repos: RepoStatus[];
+}
+
+function groupRepos(repos: RepoStatus[]): RepoGroup {
+  const root: RepoGroup = { name: '', path: '', groups: new Map(), repos: [] };
+  for (const r of repos) {
+    let g = root;
+    for (const part of r.name.split('/').slice(0, -1)) {
+      if (!g.groups.has(part))
+        g.groups.set(part, {
+          name: part,
+          path: g.path ? `${g.path}/${part}` : part,
+          groups: new Map(),
+          repos: [],
+        });
+      g = g.groups.get(part)!;
+    }
+    g.repos.push(r);
+  }
+  return root;
+}
+
+const groupAll = (g: RepoGroup): RepoStatus[] => [
+  ...g.repos,
+  ...[...g.groups.values()].flatMap(groupAll),
+];
+
+const leaf = (name: string): string => name.slice(name.lastIndexOf('/') + 1);
+const indent = (depth: number): string => `padding-left:${10 + depth * 14}px`;
+
+function repoRow(r: RepoStatus, depth: number): HTMLElement {
   const state = repoState(r);
-  const arrows =
-    !r.error &&
-    r.ahead + r.behind > 0 &&
-    h('span', { class: 'arrows', title: r.upstream ?? '' }, `↑${r.ahead} ↓${r.behind}`);
   return h(
     'div',
     {
-      class: 'item repo' + (r.path === S.selected ? ' cur' : ''),
+      class: 'row-item repo-row',
+      style: indent(depth),
+      title: r.name,
       onclick: () => void select(r.path),
     },
-    h(
-      'div',
-      { class: 'title frow' },
-      S.fetching.has(r.path)
-        ? h('span', { class: 'spin', title: t('fetchRunning') })
-        : h('span', { class: `dot d-${state}` }),
-      h('span', { class: 'fname' }, r.name),
-      arrows,
-    ),
+    S.fetching.has(r.path)
+      ? h('span', { class: 'spin', title: t('fetchRunning') })
+      : h('span', { class: `dot d-${state}` }),
+    h('span', { class: 'rname' }, leaf(r.name)),
     r.error
-      ? h(
-          'div',
-          { class: 'desc err-text' },
-          t('errorPrefix', { msg: r.error.split('\n')[0] }),
-        )
-      : h(
-          'div',
-          { class: 'desc frow' },
-          h(
-            'span',
-            { class: 'mono branch', title: r.detached ? t('detached') : r.branch },
-            r.detached ? t('detached') : r.branch,
-          ),
-          ...repoPills(r),
-          !r.upstream && !r.detached && h('span', { class: 'dim' }, t('noUpstream')),
-          r.stash > 0 && h('span', { class: 'dim' }, `stash ${r.stash}`),
-        ),
+      ? h('span', { class: 'err-text trunc' }, t('errorPrefix', { msg: r.error.split('\n')[0] }))
+      : h('span', { class: 'rbranch', title: r.detached ? t('detached') : r.branch }, r.detached ? t('detached') : r.branch),
+    h('span', { class: 'rmeta' }, ...repoPills(r), !r.error && r.ahead + r.behind > 0 && h('span', { class: 'arrows', title: r.upstream ?? '' }, `↑${r.ahead} ↓${r.behind}`)),
   );
 }
 
-function viewRepos(): HTMLElement {
-  const shown = (S.onlyDirty ? S.repos.filter((r) => dirtyCount(r) > 0) : S.repos)
-    .slice()
-    .sort((a, b) => dirtyCount(b) - dirtyCount(a) || a.name.localeCompare(b.name));
-  if (shown.length === 0) return h('div', { class: 'muted' }, t('noRepos'));
-  return h('div', { class: 'list' }, ...shown.map(repoRow));
+function groupRow(g: RepoGroup, depth: number, forceOpen: boolean): Node[] {
+  const key = 'rg:' + g.path;
+  const open = forceOpen || S.closed.has(key);
+  const all = groupAll(g);
+  const changed = all.filter((r) => dirtyCount(r) > 0 || r.conflicts > 0).length;
+  const behind = all.filter((r) => r.behind > 0).length;
+  const worst = all.reduce<RepoState>(
+    (w, r) => (STATE_RANK[repoState(r)] > STATE_RANK[w] ? repoState(r) : w),
+    'ok',
+  );
+  const row = h(
+    'div',
+    {
+      class: 'row-item group-row' + (open ? ' open' : ''),
+      style: indent(depth),
+      'aria-expanded': open ? 'true' : 'false',
+      onclick: () => {
+        if (S.closed.has(key)) S.closed.delete(key);
+        else S.closed.add(key);
+        saveView();
+        render();
+      },
+    },
+    svgIcon('chevron', 'ico chev'),
+    folderIcon(g.name, open),
+    h('span', { class: 'rname' }, g.name),
+    h(
+      'span',
+      { class: 'rmeta' },
+      !open && worst !== 'ok' && h('span', { class: `dot d-${worst}` }),
+      changed > 0 && pill(t('nChanged', { n: changed }), 'p-warn', t('groupChanges')),
+      behind > 0 && pill(`↓${behind}`, 'p-info', t('sumBehind', { n: behind })),
+      h('span', { class: 'cnt' }, String(all.length)),
+    ),
+  );
+  return open ? [row, ...groupChildren(g, depth + 1, forceOpen)] : [row];
+}
+
+function groupChildren(g: RepoGroup, depth: number, forceOpen: boolean): Node[] {
+  const groups = [...g.groups.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const repos = g.repos.slice().sort((a, b) => leaf(a.name).localeCompare(leaf(b.name)));
+  return [
+    ...groups.flatMap((x) => groupRow(x, depth, forceOpen)),
+    ...repos.map((r) => repoRow(r, depth)),
+  ];
+}
+
+function repoListing(): HTMLElement {
+  const q = S.repoFilter.trim().toLowerCase();
+  const shown = S.repos.filter(
+    (r) => (!S.onlyDirty || dirtyCount(r) > 0 || r.conflicts > 0) && (!q || r.name.toLowerCase().includes(q)),
+  );
+  if (S.repos.length === 0) return h('div', { class: 'empty' }, t('noRepos'));
+  if (shown.length === 0) return h('div', { class: 'empty' }, t('noRepoMatch'));
+  // Con un filtro attivo le cartelle si aprono tutte: i risultati non restano nascosti.
+  return h('div', { class: 'rows' }, ...groupChildren(groupRepos(shown), 0, !!q || S.onlyDirty));
 }
 
 /** Barra di riepilogo del gruppo: quanti repo, quanti da guardare. */
 function viewSummary(): HTMLElement {
   const s = summarize(S.repos);
-  const chips: HTMLElement[] = [
-    h(
-      'span',
-      { class: 'chip' },
-      s.total === 1 ? t('sumRepos1') : t('sumRepos', { n: s.total }),
-    ),
-  ];
-  if (s.errors)
-    chips.push(h('span', { class: 'chip c-danger' }, t('sumErrors', { n: s.errors })));
-  if (s.conflicts)
-    chips.push(
-      h('span', { class: 'chip c-danger' }, t('sumConflicts', { n: s.conflicts })),
-    );
-  if (s.dirty)
-    chips.push(h('span', { class: 'chip c-warn' }, t('sumDirty', { n: s.dirty })));
-  if (s.behind)
-    chips.push(h('span', { class: 'chip c-info' }, t('sumBehind', { n: s.behind })));
+  const chips: HTMLElement[] = [];
+  if (s.errors) chips.push(h('span', { class: 'chip c-danger' }, t('sumErrors', { n: s.errors })));
+  if (s.conflicts) chips.push(h('span', { class: 'chip c-danger' }, t('sumConflicts', { n: s.conflicts })));
+  if (s.dirty) chips.push(h('span', { class: 'chip c-warn' }, t('sumDirty', { n: s.dirty })));
+  if (s.behind) chips.push(h('span', { class: 'chip c-info' }, t('sumBehind', { n: s.behind })));
   if (s.ahead) chips.push(h('span', { class: 'chip' }, t('sumAhead', { n: s.ahead })));
   if (s.branches > 1)
     chips.push(
@@ -786,31 +1066,82 @@ function viewSummary(): HTMLElement {
     );
   if (s.total > 0 && !s.errors && !s.conflicts && !s.dirty && !s.behind)
     chips.push(h('span', { class: 'chip c-ok' }, t('sumClean')));
+  return h('div', { class: 'chips' }, ...chips);
+}
+
+function notes(): Child[] {
+  return [
+    S.failure && h('div', { class: 'note err' }, S.failure),
+    S.note &&
+      h(
+        'div',
+        {
+          class: 'note warn',
+          title: t('tipDismiss'),
+          onclick: () => {
+            S.note = '';
+            render();
+          },
+        },
+        S.note,
+      ),
+  ];
+}
+
+function viewList(): HTMLElement {
+  const listBox = h('div', { class: 'scroll', 'data-scroll': 'list' }, repoListing());
+  const search = h('input', {
+    type: 'search',
+    class: 'filter',
+    placeholder: t('filterRepos'),
+    'aria-label': t('filterRepos'),
+    oninput: (e: Event) => {
+      S.repoFilter = (e.target as HTMLInputElement).value;
+      listBox.replaceChildren(repoListing()); // solo la lista: il campo resta a fuoco
+    },
+  });
+  search.value = S.repoFilter;
+  const s = summarize(S.repos);
   return h(
     'div',
-    {
-      class: 'chips',
-      title: t('tipRootDir', { root: S.root, source: sourceLabel(S.source) }),
-    },
-    ...chips,
+    { class: 'view' },
+    h(
+      'div',
+      { class: 'bar' },
+      h(
+        'div',
+        {
+          class: 'bar-title',
+          title: t('tipRootDir', { root: S.root, source: sourceLabel(S.source) }),
+        },
+        h('span', { class: 'title-main' }, groupName() || t('appName')),
+        h('span', { class: 'title-sub' }, s.total === 1 ? t('sumRepos1') : t('sumRepos', { n: s.total })),
+      ),
+      iconBtn('filter', t('onlyDirty'), () => {
+        S.onlyDirty = !S.onlyDirty;
+        void orca.storage.set('onlyDirty', S.onlyDirty);
+        render();
+      }, S.onlyDirty),
+      iconBtn('refresh', t('tipRefresh'), () => void refresh()),
+      iconBtn('download', t('tipFetch', { group: groupName(), n: S.repos.length }), () => void fetchAll()),
+    ),
+    h('div', { class: 'pad' }, viewSummary(), search, ...notes()),
+    listBox,
   );
 }
 
-/** Azioni sul file selezionato: il diff vive nel tab centrale, qui restano i comandi. */
+// ---- vista di un repo
 function viewFileActions(repo: RepoStatus, f: ChangedFile): HTMLElement {
-  const box = h('div', { class: 'diffbox' });
+  const box = h('div', { class: 'card' });
   box.append(
     h(
       'div',
-      { class: 'row between' },
-      h('b', { class: 'trunc' }, f.path),
-      h(
-        'span',
-        { class: 'row' },
-        iconBtn('expand', t('tipPreview'), () => showDiff(repo, f)),
-        iconBtn('split', t('tipNativeDiff'), () => void openDiff(repo, f, 'native')),
-        iconBtn('file', t('tipOpenFile'), () => void openFile(repo, f)),
-      ),
+      { class: 'card-head' },
+      fileIcon(f.path),
+      h('span', { class: 'trunc grow' }, f.path),
+      iconBtn('expand', t('tipPreview'), () => showDiff(repo, f)),
+      iconBtn('split', t('tipNativeDiff'), () => void openDiff(repo, f, 'native')),
+      iconBtn('file', t('tipOpenFile'), () => void openFile(repo, f)),
     ),
   );
   if (f.group !== 'untracked') box.append(viewHistory(repo, f));
@@ -819,18 +1150,18 @@ function viewFileActions(repo: RepoStatus, f: ChangedFile): HTMLElement {
 
 function viewHistory(repo: RepoStatus, f: ChangedFile): HTMLElement {
   const H = S.hist;
-  const box = h('div', { class: 'diffbox' });
   if (!H || H.file !== f.path)
     return h(
       'div',
-      {},
-      iconBtn('history', t('tipHistory'), () => void loadHistory(repo.path, f.path)),
+      { class: 'card-row' },
+      btn(t('tipHistory'), () => void loadHistory(repo.path, f.path), 'ghost'),
     );
+  const box = h('div', { class: 'stack' });
   box.append(
     h(
       'div',
-      { class: 'row between' },
-      h('b', { class: 'trunc' }, t('historyOf', { file: f.path })),
+      { class: 'card-row' },
+      h('span', { class: 'muted grow' }, t('historyOf', { file: leaf(f.path) })),
       iconBtn('close', t('tipCloseHistory'), () => {
         S.hist = null;
         render();
@@ -842,20 +1173,19 @@ function viewHistory(repo: RepoStatus, f: ChangedFile): HTMLElement {
     box.append(
       h(
         'div',
-        { class: 'list histlist' },
+        { class: 'rows histlist' },
         ...H.commits.map((c) =>
           h(
             'div',
             {
-              class: 'item' + (c.hash === H.sel ? ' cur' : ''),
+              class: 'row-item commit-row' + (c.hash === H.sel ? ' cur' : ''),
               onclick: () => showCommitDiff(repo, c),
             },
-            h('div', { class: 'title' }, c.subject),
+            h('span', { class: 'rname' }, c.subject),
             h(
-              'div',
-              { class: 'desc' },
-              `${c.hash} · ${c.author} · ${fmtDate(c.at)}` +
-                (c.path !== f.path ? ` · ${c.path}` : ''),
+              'span',
+              { class: 'rmeta' },
+              `${c.hash} · ${c.author} · ${fmtDate(c.at)}` + (c.path !== f.path ? ` · ${c.path}` : ''),
             ),
           ),
         ),
@@ -868,18 +1198,11 @@ function viewHistory(repo: RepoStatus, f: ChangedFile): HTMLElement {
 
 function viewChanges(repo: RepoStatus): HTMLElement {
   const root = h('div', { class: 'stack' });
-  if (S.filesLoading && S.files.length === 0)
-    root.append(h('div', { class: 'muted' }, t('loading')));
-  else if (S.files.length === 0)
-    root.append(h('div', { class: 'muted' }, t('noChanges')));
+  if (S.filesLoading && S.files.length === 0) root.append(h('div', { class: 'empty' }, t('loading')));
+  else if (S.files.length === 0) root.append(h('div', { class: 'empty' }, t('noChanges')));
   else
     root.append(
-      h(
-        'div',
-        { class: 'row between' },
-        h('b', {}, t('nFiles', { n: S.files.length })),
-        fileViewToggle(),
-      ),
+      h('div', { class: 'toolbar' }, h('span', { class: 'muted grow' }, t('nFiles', { n: S.files.length })), fileViewToggle()),
     );
   for (const { group, title } of GROUPS) {
     const items = S.files.filter((f) => f.group === group);
@@ -900,17 +1223,9 @@ function viewChanges(repo: RepoStatus): HTMLElement {
     );
   }
   if (S.filesTotal > S.files.length)
-    root.append(
-      h(
-        'div',
-        { class: 'muted' },
-        t('filesCapped', { n: S.files.length, total: S.filesTotal }),
-      ),
-    );
+    root.append(h('div', { class: 'muted' }, t('filesCapped', { n: S.files.length, total: S.filesTotal })));
   if (S.selFile) {
-    const f = S.files.find(
-      (x) => x.path === S.selFile!.path && x.group === S.selFile!.group,
-    );
+    const f = S.files.find((x) => x.path === S.selFile!.path && x.group === S.selFile!.group);
     if (f) root.append(viewFileActions(repo, f));
   }
   return root;
@@ -918,22 +1233,19 @@ function viewChanges(repo: RepoStatus): HTMLElement {
 
 function branchItem(b: Branch): HTMLElement {
   const tg = S.target;
-  const cur = b.current || (!!tg && tg.name === b.name && tg.remote === b.remote);
+  const picked = !!tg && tg.name === b.name && tg.remote === b.remote;
   return h(
     'div',
     {
-      class: 'item' + (cur ? ' cur' : ''),
+      class: 'row-item branch-row' + (b.current ? ' current' : '') + (picked ? ' cur' : ''),
       onclick: () => {
         S.target = b.current ? null : b;
         render();
       },
     },
-    h('div', { class: 'title' }, b.name),
-    h(
-      'div',
-      { class: 'desc' },
-      [b.current ? t('current') : '', b.track].filter(Boolean).join(' · '),
-    ),
+    svgIcon(b.current ? 'check' : 'branch', 'ico ' + (b.current ? 'ok' : 'dim')),
+    h('span', { class: 'rname' }, b.name),
+    h('span', { class: 'rmeta' }, [b.track, b.at ? fmtDate(b.at) : ''].filter(Boolean).join(' · ')),
   );
 }
 
@@ -944,41 +1256,20 @@ function viewBranches(repo: RepoStatus): HTMLElement {
   return h(
     'div',
     { class: 'stack' },
-    S.switchNote &&
-      h(
-        'div',
-        { class: 'note ' + (S.switchNote.ok ? 'ok' : 'err') },
-        S.switchNote.message,
-      ),
+    S.switchNote && h('div', { class: 'note ' + (S.switchNote.ok ? 'ok' : 'err') }, S.switchNote.message),
     tg &&
       h(
         'div',
-        { class: 'row between confirm' },
-        h('span', {}, t('switchTo', { name: tg.name })),
-        h(
-          'span',
-          { class: 'row' },
-          btn('Switch', () => void doSwitch(repo, tg), 'primary'),
-          btn(t('cancel'), () => {
-            S.target = null;
-            render();
-          }),
-        ),
+        { class: 'card card-row' },
+        h('span', { class: 'grow' }, t('switchTo', { name: tg.name })),
+        btn('Switch', () => void doSwitch(repo, tg), 'primary'),
+        btn(t('cancel'), () => {
+          S.target = null;
+          render();
+        }),
       ),
-    section(
-      'b:local',
-      t('localBranches'),
-      h('div', { class: 'list' }, ...local.map(branchItem)),
-      true,
-      local.length,
-    ),
-    section(
-      'b:remote',
-      t('remoteBranches'),
-      h('div', { class: 'list' }, ...remote.map(branchItem)),
-      false,
-      remote.length,
-    ),
+    section('b:local', t('localBranches'), h('div', { class: 'rows' }, ...local.map(branchItem)), true, local.length),
+    section('b:remote', t('remoteBranches'), h('div', { class: 'rows' }, ...remote.map(branchItem)), false, remote.length),
     h('div', { class: 'muted' }, t('remotesHint')),
   );
 }
@@ -1001,65 +1292,58 @@ const fmtDate = (ms: number): string => {
 };
 
 function refChip(r: GraphCommit['refs'][number]): HTMLElement {
-  return h(
-    'span',
-    { class: `ref ${r.kind}` + (r.current ? ' cur' : ''), title: r.name },
-    r.name,
-  );
+  return h('span', { class: `ref ${r.kind}` + (r.current ? ' cur' : ''), title: r.name }, r.name);
 }
 
 function viewGraph(repo: RepoStatus): HTMLElement {
   const G = S.graph;
-  const root = h('div', { class: 'stack gfill' });
+  const root = h('div', { class: 'gview' });
   if (!G) {
-    root.append(h('div', { class: 'muted' }, t('loading')));
+    root.append(h('div', { class: 'empty' }, t('loading')));
     return root;
   }
   const locals = S.branches.filter((b) => !b.remote);
   root.append(
     h(
       'div',
-      { class: 'row between' },
+      { class: 'toolbar' },
+      dropdown({
+        label: t('tipBranchSel'),
+        value: G.branch,
+        options: [
+          { value: '', label: t('allBranches') },
+          ...locals.map((b) => ({ value: b.name, label: b.name, hint: b.current ? t('current') : undefined })),
+        ],
+        onChange: (v) => void loadGraph(repo.path, G.limit, v),
+        search: locals.length > 8,
+        icon: svgIcon('branch', 'ico dim'),
+      }),
       h(
-        'span',
-        { class: 'row' },
-        h(
-          'select',
-          {
-            class: 'btn',
-            title: t('tipBranchSel'),
-            onchange: (e: Event) =>
-              void loadGraph(repo.path, G.limit, (e.target as HTMLSelectElement).value),
+        'button',
+        {
+          type: 'button',
+          class: 'toggle' + (S.graphRemotes ? ' on' : ''),
+          'aria-pressed': S.graphRemotes ? 'true' : 'false',
+          onclick: () => {
+            S.graphRemotes = !S.graphRemotes;
+            void orca.storage.set('graphRemotes', S.graphRemotes);
+            void loadGraph(repo.path, G.limit);
           },
-          h('option', { value: '', selected: !G.branch }, t('allBranches')),
-          ...locals.map((b) =>
-            h('option', { value: b.name, selected: G.branch === b.name }, b.name),
-          ),
-        ),
-        h(
-          'label',
-          { class: 'row' },
-          h('input', {
-            type: 'checkbox',
-            checked: S.graphRemotes,
-            onchange: (e: Event) => {
-              S.graphRemotes = (e.target as HTMLInputElement).checked;
-              void orca.storage.set('graphRemotes', S.graphRemotes);
-              void loadGraph(repo.path, G.limit);
-            },
-          }),
-          t('remotesLabel'),
-        ),
+        },
+        t('remotesLabel'),
       ),
-      G.loading && h('span', { class: 'muted' }, t('loading')),
+      h('span', { class: 'grow' }),
+      G.loading && h('span', { class: 'spin', title: t('loading') }),
     ),
   );
   if (G.note && !G.sel) root.append(h('div', { class: 'note warn' }, G.note));
 
   // Righe: opzionale "modifiche non committate" in testa, poi i commit.
   const dirty = dirtyCount(repo) > 0 && !G.branch && G.head !== null;
-  const rows: { hash: string; parents: string[]; uncommitted?: boolean }[] =
-    G.commits.map((c) => ({ hash: c.hash, parents: c.parents }));
+  const rows: { hash: string; parents: string[]; uncommitted?: boolean }[] = G.commits.map((c) => ({
+    hash: c.hash,
+    parents: c.parents,
+  }));
   if (dirty) rows.unshift({ hash: UNCOMMITTED, parents: [G.head!], uncommitted: true });
   // Tutti gli hash: lo stesso numero di commit con la stessa cima può avere una storia diversa (rebase, amend).
   const key = `${G.commits.map((c) => c.hash).join(',')}|${G.head}|${dirty}`;
@@ -1069,7 +1353,6 @@ function viewGraph(repo: RepoStatus): HTMLElement {
     G.svg = renderGraphSvg(G.layout) as unknown as Node;
   }
   const gw = Math.min(G.layout.width, GRAPH_MAX_WIDTH);
-
   const svgBox = h(
     'div',
     { class: 'gsvg', style: `width:${gw}px;height:${G.layout.height}px` },
@@ -1078,22 +1361,14 @@ function viewGraph(repo: RepoStatus): HTMLElement {
   const line = (children: Child[], cls: string, onclick: () => void, title: string) =>
     h(
       'div',
-      {
-        class: 'grow ' + cls,
-        style: `height:${GRAPH_ROW}px;padding-left:${gw + 8}px`,
-        title,
-        onclick,
-      },
+      { class: 'grow-line ' + cls, style: `height:${GRAPH_ROW}px;padding-left:${gw + 8}px`, title, onclick },
       ...children,
     );
   const items: HTMLElement[] = [];
-  if (dirty) {
+  if (dirty)
     items.push(
       line(
-        [
-          h('span', { class: 'gsub' }, t('uncommitted')),
-          h('span', { class: 'gmeta' }, t('nFiles', { n: dirtyCount(repo) })),
-        ],
+        [h('span', { class: 'gsub' }, t('uncommitted')), h('span', { class: 'gmeta' }, t('nFiles', { n: dirtyCount(repo) }))],
         'unc',
         () => {
           S.tab = 'changes';
@@ -1103,8 +1378,7 @@ function viewGraph(repo: RepoStatus): HTMLElement {
         t('tipOpenChanges'),
       ),
     );
-  }
-  for (const c of G.commits) {
+  for (const c of G.commits)
     items.push(
       line(
         [
@@ -1119,24 +1393,27 @@ function viewGraph(repo: RepoStatus): HTMLElement {
         `${c.hash.slice(0, 7)} · ${c.author} · ${fmtDate(c.at)}`,
       ),
     );
-  }
   const list = h(
     'div',
-    { class: 'gscroll', style: `flex:${S.paneR} 1 0` },
+    {
+      class: 'gscroll',
+      'data-scroll': `graph:${repo.path}`,
+      // Senza dettaglio la lista prende tutta l'altezza.
+      style: `flex:${G.sel ? S.paneR : 1} 1 0`,
+    },
     h('div', { class: 'ginner' }, svgBox, ...items),
+    G.hasMore &&
+      h(
+        'div',
+        { class: 'more' },
+        btn(t('loadMore', { n: GRAPH_PAGE }), () => void loadGraph(repo.path, G.limit + GRAPH_PAGE), 'ghost'),
+      ),
   );
   root.append(list);
-  if (G.hasMore)
-    root.append(
-      btn(
-        t('loadMore', { n: GRAPH_PAGE }),
-        () => void loadGraph(repo.path, G.limit + GRAPH_PAGE),
-      ),
-    );
   if (G.sel) {
     const detail = h(
       'div',
-      { class: 'gdetail', style: `flex:${1 - S.paneR} 1 0` },
+      { class: 'gdetail', 'data-scroll': `gdetail:${repo.path}`, style: `flex:${1 - S.paneR} 1 0` },
       viewCommitDetail(repo, G),
     );
     root.append(splitter(list, detail), detail);
@@ -1161,8 +1438,7 @@ function buildTree<T extends FileEntry>(files: T[]): TreeNode<T> {
   for (const f of files) {
     let node = root;
     for (const part of f.path.split('/').slice(0, -1)) {
-      if (!node.dirs.has(part))
-        node.dirs.set(part, { name: part, dirs: new Map(), files: [] });
+      if (!node.dirs.has(part)) node.dirs.set(part, { name: part, dirs: new Map(), files: [] });
       node = node.dirs.get(part)!;
     }
     node.files.push(f);
@@ -1173,74 +1449,92 @@ function buildTree<T extends FileEntry>(files: T[]): TreeNode<T> {
 const countFiles = <T>(n: TreeNode<T>): number =>
   n.files.length + [...n.dirs.values()].reduce((s, d) => s + countFiles(d), 0);
 
-/** Cartelle richiudibili (catene di cartelle con un solo figlio fuse: `src/a/b`), poi i file. */
+/** Cartella di un albero: catene di cartelle con un solo figlio fuse (`src/a/b`). */
+function mergedDir<T>(d: TreeNode<T>): { node: TreeNode<T>; name: string } {
+  let node = d;
+  let name = d.name;
+  while (node.files.length === 0 && node.dirs.size === 1) {
+    node = [...node.dirs.values()][0];
+    name += '/' + node.name;
+  }
+  return { node, name };
+}
+
+/**
+ * Albero di file: cartelle con l'icona del tema, poi i file. `lazy`: le cartelle partono chiuse e
+ * si riempiono solo quando si aprono (Files, migliaia di file); altrimenti partono aperte.
+ */
 function treeNodes<T extends FileEntry>(
   node: TreeNode<T>,
   scope: string,
-  row: (f: T, tree: boolean) => HTMLElement,
+  row: (f: T, depth: number) => HTMLElement,
+  lazy: boolean,
+  depth = 0,
   prefix = '',
 ): Node[] {
   const out: Node[] = [];
   for (const d of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-    let cur = d;
-    let name = d.name;
-    while (cur.files.length === 0 && cur.dirs.size === 1) {
-      cur = [...cur.dirs.values()][0];
-      name += '/' + cur.name;
-    }
+    const { node: cur, name } = mergedDir(d);
     const path = `${prefix}${name}/`;
-    out.push(
-      section(
-        `t:${scope}:${path}`,
-        name,
-        h('div', { class: 'tree' }, ...treeNodes(cur, scope, row, path)),
-        true,
-        countFiles(cur),
-      ),
+    const key = `${lazy ? 'f' : 't'}:${scope}:${path}`;
+    // In `S.closed` = invertito rispetto al default (chiuso se lazy, aperto altrimenti).
+    const open = lazy ? S.closed.has(key) : !S.closed.has(key);
+    const body = h('div', { class: 'tree-body' });
+    const fill = () => {
+      if (!body.hasChildNodes()) body.append(...treeNodes(cur, scope, row, lazy, depth + 1, path));
+    };
+    if (open) fill();
+    let icon = folderIcon(name, open);
+    const summary = h(
+      'summary',
+      { class: 'row-item dir-row', style: indent(depth) },
+      svgIcon('chevron', 'ico chev'),
+      icon,
+      h('span', { class: 'rname' }, name),
+      h('span', { class: 'cnt' }, String(countFiles(cur))),
     );
+    const det = h('details', { open }, summary, body);
+    det.addEventListener('toggle', () => {
+      if (det.open) fill();
+      if (det.open === lazy) S.closed.add(key);
+      else S.closed.delete(key);
+      const next = folderIcon(name, det.open);
+      icon.replaceWith(next);
+      icon = next;
+      saveView();
+    });
+    out.push(det);
   }
-  out.push(...node.files.map((f) => row(f, true)));
+  out.push(...node.files.map((f) => row(f, depth)));
   return out;
 }
 
 const statNum = (n: number | null, cls: string, sign: string): Child =>
   n !== null && n > 0 && h('span', { class: cls }, `${sign}${n}`);
 
-/** Riga di un file: icona colorata per stato, nome, cartella (solo in lista piatta), righe +/-, lettera di stato a destra. */
-function fileRow(
-  f: FileEntry,
-  tree: boolean,
-  selected: boolean,
-  onclick: () => void,
-): HTMLElement {
+/** Riga di un file: icona del tema, nome (colorato per stato), cartella (solo in lista piatta), righe +/-, lettera di stato. */
+function fileRow(f: FileEntry, depth: number, flat: boolean, selected: boolean, onclick: () => void): HTMLElement {
   const i = f.path.lastIndexOf('/');
-  const desc =
-    (tree ? '' : i >= 0 ? f.path.slice(0, i) : '.') +
-    (f.origPath ? ` ← ${f.origPath}` : '');
-  const cls = `st-${f.code === '?' ? 'q' : f.code}`;
-  const icon = h('span', { class: `ficon ${cls}` });
-  icon.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS.file}"/></svg>`;
+  const dir = flat && i >= 0 ? f.path.slice(0, i) : '';
+  const cls = f.code ? `st-${f.code === '?' ? 'q' : f.code}` : '';
   return h(
     'div',
-    { class: 'item' + (selected ? ' cur' : ''), onclick },
+    {
+      class: 'row-item file-row' + (selected ? ' cur' : ''),
+      style: `padding-left:${(flat ? 10 : 30) + depth * 14}px`,
+      title: f.path + (f.origPath ? ` ← ${f.origPath}` : ''),
+      onclick,
+    },
+    fileIcon(f.path),
+    h('span', { class: `rname ${cls}` }, f.path.slice(i + 1)),
+    (dir || f.origPath) && h('span', { class: 'rdir' }, dir + (f.origPath ? ` ← ${f.origPath}` : '')),
     h(
-      'div',
-      { class: 'title frow' },
-      icon,
-      h('span', { class: 'fname' }, f.path.slice(i + 1)),
+      'span',
+      { class: 'rmeta' },
       statNum(f.added, 'add', '+'),
       statNum(f.deleted, 'del', '-'),
-      f.code &&
-        h(
-          'span',
-          {
-            class: `code ${cls}`,
-            title: STATUS_KEY[f.code] ? t(STATUS_KEY[f.code]) : f.code,
-          },
-          f.code,
-        ),
+      f.code && h('span', { class: `code ${cls}`, title: STATUS_KEY[f.code] ? t(STATUS_KEY[f.code]) : f.code }, f.code),
     ),
-    desc && h('div', { class: 'desc' }, desc),
   );
 }
 
@@ -1262,20 +1556,19 @@ function fileList<T extends FileEntry>(
   isSelected: (f: T) => boolean,
   onSelect: (f: T) => void,
 ): HTMLElement {
-  const row = (f: T, tree: boolean) => fileRow(f, tree, isSelected(f), () => onSelect(f));
+  const flat = S.fileView === 'flat';
+  const row = (f: T, depth: number) => fileRow(f, depth, flat, isSelected(f), () => onSelect(f));
   return h(
     'div',
-    { class: 'list' },
-    ...(S.fileView === 'tree'
-      ? treeNodes(buildTree(files), scope, row)
-      : files.map((f) => row(f, false))),
+    { class: 'rows' },
+    ...(flat ? files.map((f) => row(f, 0)) : treeNodes(buildTree(files), scope, row, false)),
   );
 }
 
 function fileViewToggle(): HTMLElement {
   return h(
     'span',
-    { class: 'row' },
+    { class: 'seg' },
     iconBtn('list', t('tipFlat'), () => setFileView('flat'), S.fileView === 'flat'),
     iconBtn('tree', t('tipTree'), () => setFileView('tree'), S.fileView === 'tree'),
   );
@@ -1283,13 +1576,14 @@ function fileViewToggle(): HTMLElement {
 
 function viewCommitDetail(repo: RepoStatus, G: GraphState): HTMLElement {
   const c = G.commits.find((x) => x.hash === G.sel);
-  const box = h('div', { class: 'diffbox' });
+  const box = h('div', { class: 'stack' });
   if (!c) return box;
   box.append(
     h(
       'div',
-      { class: 'row between' },
-      h('b', {}, c.hash.slice(0, 10)),
+      { class: 'card-row' },
+      h('span', { class: 'mono strong' }, c.hash.slice(0, 10)),
+      h('span', { class: 'muted grow trunc' }, `${c.author} · ${fmtDate(c.at)}`),
       iconBtn('close', t('tipCloseDetail'), () => {
         G.sel = null;
         G.detail = null;
@@ -1297,7 +1591,6 @@ function viewCommitDetail(repo: RepoStatus, G: GraphState): HTMLElement {
         render();
       }),
     ),
-    h('div', { class: 'muted' }, `${c.author} · ${fmtDate(c.at)}`),
   );
   if (c.refs.length) box.append(h('div', { class: 'row wrap' }, ...c.refs.map(refChip)));
   if (G.note) box.append(h('div', { class: 'muted' }, G.note));
@@ -1306,28 +1599,13 @@ function viewCommitDetail(repo: RepoStatus, G: GraphState): HTMLElement {
     const [first, ...rest] = G.detail.body.split('\n');
     box.append(
       rest.some((l) => l.trim())
-        ? section(
-            'cmsg',
-            first,
-            h('pre', { class: 'cmsg' }, rest.join('\n').trim()),
-            false,
-          )
+        ? section('cmsg', first, h('pre', { class: 'cmsg' }, rest.join('\n').trim()), false)
         : h('div', { class: 'cmsg-one' }, first),
     );
     const files = G.detail.files;
     box.append(
-      h(
-        'div',
-        { class: 'row between' },
-        h('b', {}, t('nFiles', { n: files.length })),
-        fileViewToggle(),
-      ),
-      fileList(
-        files,
-        `c:${G.sel}`,
-        (f) => G.fileSel === f,
-        (f) => showGraphFile(repo, f),
-      ),
+      h('div', { class: 'toolbar' }, h('span', { class: 'muted grow' }, t('nFiles', { n: files.length })), fileViewToggle()),
+      fileList(files, `c:${G.sel}`, (f) => G.fileSel === f, (f) => showGraphFile(repo, f)),
     );
   }
   return box;
@@ -1380,79 +1658,27 @@ function splitter(list: HTMLElement, detail: HTMLElement): HTMLElement {
 /** Rows shown at most in a flat list or a filter result: the panel stays fast on big repos. */
 const MAX_FLAT = 500;
 
-/** Folders closed by default and filled only when opened: a repo can have thousands of files. */
-function lazyTree(
-  node: TreeNode<FileEntry>,
-  scope: string,
-  row: (f: FileEntry) => HTMLElement,
-  prefix = '',
-): Node[] {
-  const out: Node[] = [];
-  for (const d of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-    let cur = d;
-    let name = d.name;
-    while (cur.files.length === 0 && cur.dirs.size === 1) {
-      cur = [...cur.dirs.values()][0];
-      name += '/' + cur.name;
-    }
-    const path = `${prefix}${name}/`;
-    const key = `f:${scope}:${path}`;
-    const body = h('div', { class: 'tree' });
-    const fill = () => {
-      if (!body.hasChildNodes()) body.append(...lazyTree(cur, scope, row, path));
-    };
-    // In `S.closed` = toggled from the default, which is closed here: so it means open.
-    const open = S.closed.has(key);
-    if (open) fill();
-    const det = h(
-      'details',
-      { open },
-      h(
-        'summary',
-        {},
-        h('span', { class: 'stitle' }, name),
-        h('span', { class: 'cnt' }, String(countFiles(cur))),
-      ),
-      body,
-    );
-    det.addEventListener('toggle', () => {
-      if (det.open) {
-        fill();
-        S.closed.add(key);
-      } else S.closed.delete(key);
-      saveView();
-    });
-    out.push(det);
-  }
-  out.push(...node.files.map(row));
-  return out;
-}
-
-function filesListing(
-  repo: RepoStatus,
-  T: NonNullable<typeof S.tree>,
-): HTMLElement {
-  const row = (f: FileEntry, tree: boolean) =>
-    fileRow(f, tree, f.path === T.sel, () => void viewFile(repo, f.path));
+function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElement {
+  const row = (f: FileEntry, depth: number, flat: boolean) =>
+    fileRow(f, depth, flat, f.path === T.sel, () => void viewFile(repo, f.path));
   const q = S.treeFilter.trim().toLowerCase();
   const flat = q ? T.files.filter((f) => f.path.toLowerCase().includes(q)) : T.files;
   if (q || S.fileView === 'flat') {
-    if (flat.length === 0)
-      return h('div', { class: 'muted' }, t(q ? 'noFileMatch' : 'noFiles'));
+    if (flat.length === 0) return h('div', { class: 'empty' }, t(q ? 'noFileMatch' : 'noFiles'));
     const shown = flat.slice(0, MAX_FLAT);
     return h(
       'div',
       { class: 'stack' },
       shown.length < flat.length &&
         h('div', { class: 'muted' }, t('flatCapped', { n: shown.length, total: flat.length })),
-      h('div', { class: 'list' }, ...shown.map((f) => row(f, false))),
+      h('div', { class: 'rows' }, ...shown.map((f) => row(f, 0, true))),
     );
   }
-  if (T.files.length === 0) return h('div', { class: 'muted' }, t('noFiles'));
+  if (T.files.length === 0) return h('div', { class: 'empty' }, t('noFiles'));
   return h(
     'div',
-    { class: 'list' },
-    ...lazyTree(buildTree(T.files), repo.path, (f) => row(f, true)),
+    { class: 'rows' },
+    ...treeNodes(buildTree(T.files), repo.path, (f, d) => row(f, d, false), true),
   );
 }
 
@@ -1460,66 +1686,99 @@ function viewFiles(repo: RepoStatus): HTMLElement {
   const T = S.tree;
   const root = h('div', { class: 'stack' });
   if (!T || T.path !== repo.path) {
-    root.append(h('div', { class: 'muted' }, t('loading')));
+    root.append(h('div', { class: 'empty' }, t('loading')));
     return root;
   }
   const listBox = h('div', {});
   const fill = () =>
     listBox.replaceChildren(
-      T.loading && !T.files.length
-        ? h('div', { class: 'muted' }, t('loading'))
-        : filesListing(repo, T),
+      T.loading && !T.files.length ? h('div', { class: 'empty' }, t('loading')) : filesListing(repo, T),
     );
   const box = h('input', {
     type: 'search',
-    class: 'filter',
+    class: 'filter grow',
     placeholder: t('filterFiles'),
     'aria-label': t('filterFiles'),
     oninput: (e: Event) => {
       S.treeFilter = (e.target as HTMLInputElement).value;
-      fill(); // only the list: a full render would steal the caret
+      fill(); // solo la lista: un render completo toglierebbe il cursore
     },
   });
   box.value = S.treeFilter;
-  root.append(
-    h('div', { class: 'row between' }, box, fileViewToggle()),
-    h('div', { class: 'muted' }, t('filesNote')),
-  );
+  root.append(h('div', { class: 'toolbar' }, box, fileViewToggle()));
   if (T.note) root.append(h('div', { class: 'note warn' }, T.note));
   fill();
   root.append(listBox);
   if (T.total > T.files.length)
-    root.append(
-      h('div', { class: 'muted' }, t('treeCapped', { n: T.files.length, total: T.total })),
-    );
+    root.append(h('div', { class: 'muted' }, t('treeCapped', { n: T.files.length, total: T.total })));
+  root.append(h('div', { class: 'muted hint' }, t('filesNote')));
   return root;
 }
 
-function viewDetail(): HTMLElement {
-  const repo = selectedRepo();
-  if (!repo) return h('div', { class: 'muted' }, t('pickRepo'));
-  const tabs: [Tab, string][] = [
-    ['changes', t('tabChanges')],
-    ['files', t('tabFiles')],
-    ['branches', t('tabBranches')],
-    ['graph', t('tabGraph')],
+function viewRepo(repo: RepoStatus): HTMLElement {
+  const tabs: [Tab, string, number | null][] = [
+    ['changes', t('tabChanges'), S.files.length || null],
+    ['files', t('tabFiles'), null],
+    ['branches', t('tabBranches'), null],
+    ['graph', t('tabGraph'), null],
   ];
+  const state = repoState(repo);
+  const body =
+    S.tab === 'graph'
+      ? h('div', { class: 'tabbody fixed' }, viewGraph(repo))
+      : h(
+          'div',
+          { class: 'tabbody', 'data-scroll': `tab:${S.tab}:${repo.path}` },
+          S.tab === 'changes' ? viewChanges(repo) : S.tab === 'files' ? viewFiles(repo) : viewBranches(repo),
+        );
   return h(
     'div',
-    { class: 'stack' + (S.tab === 'graph' ? ' dfill' : '') },
+    { class: 'view' },
     h(
       'div',
-      { class: 'row between' },
-      h('b', {}, repo.name),
+      { class: 'bar' },
+      iconBtn('back', t('tipBack'), () => {
+        resetDetail(null);
+        saveView();
+        render();
+      }),
+      dropdown({
+        label: t('switchRepo'),
+        value: repo.path,
+        options: S.repos
+          .slice()
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((r) => ({ value: r.path, label: r.name, hint: dirtyCount(r) ? `${dirtyCount(r)} M` : undefined })),
+        onChange: (p) => void select(p),
+        search: true,
+        icon: h('span', { class: `dot d-${state}` }),
+        cls: 'dd-repo grow',
+      }),
       iconBtn('external', t('tipOpenWorkspace'), () => void openRepo(repo)),
     ),
     h(
       'div',
-      { class: 'tabs' },
-      ...tabs.map(([id, label]) =>
+      { class: 'meta' },
+      svgIcon('branch', 'ico dim'),
+      h('span', { class: 'mono trunc', title: repo.branch }, repo.detached ? t('detached') : repo.branch),
+      repo.ahead + repo.behind > 0 && h('span', { class: 'arrows', title: repo.upstream ?? '' }, `↑${repo.ahead} ↓${repo.behind}`),
+      !repo.upstream && !repo.detached && h('span', { class: 'muted' }, t('noUpstream')),
+      ...repoPills(repo),
+      repo.stash > 0 && h('span', { class: 'muted' }, `stash ${repo.stash}`),
+      h('span', { class: 'grow' }),
+      repo.lastCommitAt !== null &&
+        h('span', { class: 'muted trunc last', title: repo.lastCommitSubject }, fmtDate(repo.lastCommitAt)),
+    ),
+    h(
+      'div',
+      { class: 'tabs', role: 'tablist' },
+      ...tabs.map(([id, label, n]) =>
         h(
           'button',
           {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': S.tab === id ? 'true' : 'false',
             class: 'tab' + (S.tab === id ? ' on' : ''),
             onclick: () => {
               S.tab = id;
@@ -1530,16 +1789,12 @@ function viewDetail(): HTMLElement {
             },
           },
           label,
+          n !== null && h('span', { class: 'tab-n' }, String(n)),
         ),
       ),
     ),
-    S.tab === 'changes'
-      ? viewChanges(repo)
-      : S.tab === 'files'
-        ? viewFiles(repo)
-        : S.tab === 'branches'
-        ? viewBranches(repo)
-        : viewGraph(repo),
+    ...notes().map((n) => n && h('div', { class: 'pad' }, n)),
+    body,
   );
 }
 
@@ -1551,18 +1806,21 @@ document.body.append(probe);
 
 /** Dice al frame se il tema è scuro o chiaro (scrollbar, select e checkbox di sistema): dedotto dalla luminanza dello sfondo. */
 function applyColorScheme(): void {
-  probe.style.background = 'var(--orca-background)'; // il body usa color-mix: il valore calcolato non è un semplice rgb()
-  const m = /rgba?\((\d+)[ ,]+(\d+)[ ,]+(\d+)/.exec(
-    getComputedStyle(probe).backgroundColor,
-  );
-  if (!m) return;
-  const lum =
-    (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
-  const theme = lum < 0.5 ? 'dark' : 'light';
+  const cls = document.documentElement.classList;
+  let theme: 'dark' | 'light' | null = cls.contains('light') ? 'light' : cls.contains('dark') ? 'dark' : null;
+  if (!theme) {
+    probe.style.background = 'var(--orca-background)'; // il body usa color-mix: il valore calcolato non è un semplice rgb()
+    const m = /rgba?\((\d+)[ ,]+(\d+)[ ,]+(\d+)/.exec(getComputedStyle(probe).backgroundColor);
+    if (!m) return;
+    const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+    theme = lum < 0.5 ? 'dark' : 'light';
+  }
   const root = document.documentElement;
   if (root.dataset.theme === theme) return; // evita di riattivare l'osservatore sotto
   root.style.colorScheme = theme;
   root.dataset.theme = theme;
+  // Le icone hanno varianti chiare: al cambio di tema si ridisegna con quelle giuste.
+  if (iconThemes) queueMicrotask(render);
 }
 // Orca cambia le variabili del tema sul frame già aperto: si rilegge senza aspettare un render.
 new MutationObserver(applyColorScheme).observe(document.documentElement, {
@@ -1570,85 +1828,42 @@ new MutationObserver(applyColorScheme).observe(document.documentElement, {
   attributeFilter: ['style', 'class'],
 });
 
-let restoreScroll: number | null = null;
+/** Scroll di ogni area scorrevole (`data-scroll`), conservato tra un render e l'altro e tra riaperture. */
+const scrollMemo = new Map<string, number>();
+app.addEventListener(
+  'scroll',
+  (e) => {
+    const el = e.target as HTMLElement;
+    const key = el?.dataset?.scroll;
+    if (key) {
+      scrollMemo.set(key, el.scrollTop);
+      if (key === 'list') saveView();
+    }
+  },
+  true,
+);
 
 function render(): void {
   hideTip();
-  const scroll = app.scrollTop;
-  // The filter box is rebuilt below: if it had the focus, give it back (typing must not stop).
-  const refocus = !!(document.activeElement as HTMLElement | null)?.matches?.('input.filter');
+  closePopover();
+  // Il campo di filtro viene ricreato: se aveva il fuoco glielo si ridà (la digitazione non si ferma).
+  const focused = document.activeElement as HTMLElement | null;
+  const refocus = focused?.matches?.('input.filter') ? (focused.getAttribute('aria-label') ?? '') : null;
   applyColorScheme();
-  const parts: Child[] = [
-    S.root &&
-      h(
-        'div',
-        {
-          class: 'group',
-          title: t('tipRootDir', { root: S.root, source: sourceLabel(S.source) }),
-        },
-        h('b', { class: 'trunc' }, groupName()),
-        h('span', { class: 'muted trunc' }, sourceLabel(S.source)),
-      ),
-    h(
-      'div',
-      { class: 'row between' },
-      viewSummary(),
-      h(
-        'span',
-        { class: 'row' },
-        iconBtn('refresh', t('tipRefresh'), () => void refresh()),
-        iconBtn(
-          'download',
-          t('tipFetch', { group: groupName(), n: S.repos.length }),
-          () => void fetchAll(),
-        ),
-      ),
-    ),
-    h(
-      'label',
-      { class: 'row' },
-      h('input', {
-        type: 'checkbox',
-        checked: S.onlyDirty,
-        onchange: (e: Event) => {
-          S.onlyDirty = (e.target as HTMLInputElement).checked;
-          void orca.storage.set('onlyDirty', S.onlyDirty);
-          render();
-        },
-      }),
-      t('onlyDirty'),
-    ),
-    S.failure && h('div', { class: 'note err' }, S.failure),
-    S.note &&
-      h(
-        'div',
-        {
-          class: 'note warn',
-          title: t('tipDismiss'),
-          onclick: () => {
-            S.note = '';
-            render();
-          },
-        },
-        S.note,
-      ),
-    viewRepos(),
-    h('hr'),
-    viewDetail(),
-  ];
-  app.replaceChildren(...parts.filter((c): c is Node => !!c));
-  app.scrollTop = scroll;
-  if (refocus) {
-    const box = app.querySelector<HTMLInputElement>('input.filter');
+  const repo = selectedRepo();
+  app.replaceChildren(repo ? viewRepo(repo) : viewList());
+  for (const el of app.querySelectorAll<HTMLElement>('[data-scroll]')) {
+    const v = scrollMemo.get(el.dataset.scroll!);
+    if (v) el.scrollTop = v;
+  }
+  if (refocus !== null) {
+    const box = [...app.querySelectorAll<HTMLInputElement>('input.filter')].find(
+      (b) => (b.getAttribute('aria-label') ?? '') === refocus,
+    );
     if (box) {
       box.focus({ preventScroll: true });
       box.setSelectionRange(box.value.length, box.value.length);
     }
-  }
-  // Ripristino dello scroll salvato: il contenuto cresce man mano che arrivano i file, quindi si riapplica finché non ha finito.
-  if (restoreScroll !== null) {
-    app.scrollTop = restoreScroll;
-    if (!S.filesLoading) restoreScroll = null;
   }
 }
 
@@ -1683,99 +1898,155 @@ document.addEventListener('mouseout', hideTip);
 document.addEventListener('pointerdown', hideTip);
 
 const STYLE = `
-:root { --c-warn:#e2c08d; --c-danger:#f0705f; --c-info:#6cb6ff; --c-ok:#73c991; --c-purple:#b392f0;
-  --line: color-mix(in srgb, var(--orca-foreground) 16%, transparent); --hover: color-mix(in srgb, var(--orca-foreground) 8%, transparent);
-  --sel: color-mix(in srgb, var(--orca-foreground) 15%, transparent); --dim: color-mix(in srgb, var(--orca-foreground) 62%, transparent) }
-.tip { display:none; position:fixed; z-index:1000; max-width:260px; padding:4px 8px; border-radius:5px; font-size:12px; line-height:1.35;
-  pointer-events:none; color:var(--orca-foreground); background:var(--orca-background); border:1px solid var(--line); box-shadow:0 2px 8px rgba(0,0,0,.4) }
-html, body { height:100% }
-body { margin:0; padding:10px 14px; height:100vh; box-sizing:border-box; display:flex; flex-direction:column; font:13px system-ui, sans-serif; color:var(--orca-foreground);
-  background:color-mix(in srgb, var(--orca-foreground) 6%, var(--orca-background)); }
-#app { display:flex; flex-direction:column; gap:8px; flex:1; min-height:0; overflow:auto; scrollbar-gutter:stable }
-.dfill { flex:1 1 0; min-height:360px } .gfill { flex:1 1 0; min-height:0 }
-.row { display:flex; gap:6px; align-items:center } .between { justify-content:space-between }
-.stack { display:flex; flex-direction:column; gap:8px }
-:root { --c-conflict:#ff9f43 }
+:root { --c-warn:#e2c08d; --c-danger:#f0705f; --c-info:#6cb6ff; --c-ok:#73c991; --c-purple:#b392f0; --c-conflict:#ff9f43;
+  --fg: var(--orca-foreground, #ccc); --bg: var(--orca-background, #1e1e1e);
+  --line: var(--orca-border, color-mix(in srgb, var(--fg) 16%, transparent));
+  --hover: color-mix(in srgb, var(--fg) 7%, transparent);
+  --sel: var(--orca-accent, color-mix(in srgb, var(--fg) 14%, transparent));
+  --sel-fg: var(--orca-accent-foreground, var(--fg));
+  --dim: var(--orca-muted-foreground, color-mix(in srgb, var(--fg) 62%, transparent));
+  --pop: var(--orca-popover, var(--bg)); --pop-fg: var(--orca-popover-foreground, var(--fg));
+  --primary: var(--orca-primary, #2f6feb); --primary-fg: var(--orca-primary-foreground, #fff);
+  --ring: var(--orca-ring, var(--c-info)); --radius: var(--orca-radius, 6px); --input: var(--orca-input, var(--line)) }
 :root[data-theme='light'] { --c-conflict:#b45309; --c-warn:#8a5a00; --c-danger:#b42318; --c-info:#0b5cad; --c-ok:#1a7f37; --c-purple:#6f42c1 }
-[role='button']:focus-visible, .vsplit:focus-visible { outline:1px solid var(--c-info); outline-offset:-1px }
-.muted { color:var(--dim); font-size:12px } .dim { color:var(--dim) } .trunc { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace }
-hr { width:100%; border:0; border-top:1px solid var(--line); margin:2px 0 }
-.btn { font:inherit; font-size:12px; padding:3px 9px; border-radius:6px; cursor:pointer; color:inherit; background:transparent; border:1px solid var(--line) }
-.ico-btn { display:inline-flex; align-items:center; justify-content:center; padding:4px 6px } .ico-btn svg { display:block }
-.btn:hover { background:var(--hover) } .btn.primary { background:#2f6feb; border-color:#2f6feb; color:#fff }
-.group { display:flex; flex-direction:column; gap:1px; min-width:0 } .group b { font-size:13px }
-.chips { display:flex; flex-wrap:wrap; gap:4px; min-width:0 }
+* { box-sizing:border-box }
+html, body { height:100% }
+body { margin:0; height:100vh; display:flex; flex-direction:column; overflow:hidden;
+  font:13px/1.4 var(--orca-font-sans, system-ui, sans-serif); color:var(--fg); background:var(--bg) }
+.mono, .code, .arrows, .pill, .rbranch { font-family:var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace) }
+#app { flex:1; min-height:0; display:flex; flex-direction:column }
+.view { flex:1; min-height:0; display:flex; flex-direction:column }
+.scroll, .tabbody { flex:1; min-height:0; overflow:auto; scrollbar-gutter:stable }
+.tabbody { padding:8px 10px 12px } .tabbody.fixed { overflow:hidden; display:flex; flex-direction:column; padding:8px 10px }
+.pad { display:flex; flex-direction:column; gap:8px; padding:0 10px 8px }
+.stack { display:flex; flex-direction:column; gap:8px }
+.row { display:flex; gap:6px; align-items:center } .row.wrap { flex-wrap:wrap }
+.grow { flex:1 1 auto; min-width:0 }
+.muted { color:var(--dim); font-size:12px } .dim { color:var(--dim) } .ok { color:var(--c-ok) } .strong { font-weight:600 }
+.hint { font-size:11.5px; opacity:.8 }
+.trunc { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0 }
+.empty { color:var(--dim); font-size:12px; padding:18px 4px; text-align:center }
+[role='button']:focus-visible, button:focus-visible, .vsplit:focus-visible, summary:focus-visible { outline:1px solid var(--ring); outline-offset:-1px }
+/* barre */
+.bar { display:flex; align-items:center; gap:4px; padding:8px 8px 8px 10px; min-height:44px; border-bottom:1px solid var(--line) }
+.bar-title { flex:1; min-width:0; display:flex; align-items:baseline; gap:8px }
+.title-main { font-weight:600; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.title-sub { color:var(--dim); font-size:12px; white-space:nowrap }
+.list-tools { padding-top:8px }
+.bar + .pad { padding-top:8px }
+.meta { display:flex; align-items:center; gap:6px; padding:6px 10px; font-size:12px; border-bottom:1px solid var(--line); min-width:0 }
+.meta .last { max-width:45% }
+.toolbar { display:flex; align-items:center; gap:6px; min-height:26px }
+/* pulsanti */
+.btn { font:inherit; font-size:12px; padding:3px 10px; border-radius:var(--radius); cursor:pointer; color:inherit; background:transparent; border:1px solid var(--line); white-space:nowrap }
+.btn:hover { background:var(--hover) } .btn.primary { background:var(--primary); border-color:var(--primary); color:var(--primary-fg) }
+.btn.ghost { border-color:transparent; color:var(--dim) } .btn.ghost:hover { color:var(--fg) }
+.ico-btn { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; padding:0; border-color:transparent; color:var(--dim); flex:none }
+.ico-btn:hover { color:var(--fg) } .ico-btn svg { display:block }
+.ico-btn.primary { background:var(--sel); border-color:transparent; color:var(--sel-fg) }
+.seg { display:inline-flex; gap:2px }
+.toggle { font:inherit; font-size:12px; padding:2px 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--dim); cursor:pointer }
+.toggle.on { background:var(--sel); color:var(--sel-fg); border-color:transparent }
+.ico { display:inline-flex; flex:none } .ico svg { display:block }
+.ticon { width:16px; height:16px; flex:none; display:inline-flex; align-items:center; justify-content:center; color:var(--dim) }
+img.ticon { object-fit:contain }
+/* campi */
+.filter, .pop-search { font:inherit; font-size:12px; padding:5px 9px; border-radius:var(--radius); color:inherit; background:color-mix(in srgb, var(--fg) 4%, transparent); border:1px solid var(--input); min-width:0; width:100% }
+.toolbar .filter { width:auto }
+.filter:focus, .pop-search:focus { outline:1px solid var(--ring); outline-offset:-1px }
+/* menu a tendina */
+.dd { font:inherit; font-size:12px; display:inline-flex; align-items:center; gap:6px; min-width:0; max-width:100%; padding:4px 8px; border-radius:var(--radius); cursor:pointer;
+  color:inherit; background:transparent; border:1px solid var(--line) }
+.dd:hover { background:var(--hover) } .dd-label { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left }
+.dd-chev { color:var(--dim) } .dd-repo { border-color:transparent; font-size:13px; font-weight:600; padding:4px 6px }
+.pop { position:fixed; z-index:1001; display:flex; flex-direction:column; max-width:min(420px, calc(100vw - 8px)); overflow:hidden;
+  background:var(--pop); color:var(--pop-fg); border:1px solid var(--line); border-radius:var(--radius); box-shadow:0 8px 24px rgba(0,0,0,.35); padding:4px }
+.pop:focus { outline:none } .pop-search { margin-bottom:4px; flex:none }
+.pop-list { overflow:auto; min-height:0 }
+.pop-item { display:flex; align-items:center; gap:6px; padding:4px 8px; border-radius:calc(var(--radius) - 2px); cursor:pointer; white-space:nowrap }
+.pop-item.act { background:var(--sel); color:var(--sel-fg) }
+.pop-check { visibility:hidden; color:var(--dim) } .pop-item.sel .pop-check { visibility:visible }
+.pop-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis } .pop-hint { color:var(--dim); font-size:11px }
+.pop-empty { color:var(--dim); padding:6px 8px; font-size:12px }
+/* righe */
+.rows { display:flex; flex-direction:column }
+.row-item { display:flex; align-items:center; gap:6px; min-height:26px; padding:3px 10px; cursor:pointer; border-radius:calc(var(--radius) - 2px); min-width:0 }
+.row-item:hover { background:var(--hover) } .row-item.cur { background:var(--sel); color:var(--sel-fg) }
+.scroll .rows { padding:4px }
+.rname { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.rbranch, .rdir { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); font-size:11.5px }
+.rmeta { margin-left:auto; display:inline-flex; align-items:center; gap:5px; flex:none; color:var(--dim); font-size:11.5px }
+.group-row .rname { font-weight:600 } .group-row .chev, .dir-row .chev { color:var(--dim); transition:transform .12s }
+.group-row.open .chev, details[open] > .dir-row .chev { transform:rotate(90deg) }
+.row-item { min-height:28px }
+.commit-row { flex-wrap:wrap } .commit-row .rmeta { margin-left:0; width:100% }
+.histlist { max-height:30vh; overflow:auto }
+.dot { flex:none; width:8px; height:8px; border-radius:50% }
+.d-ok { background:var(--c-ok) } .d-warn { background:var(--c-warn) } .d-info { background:var(--c-info) } .d-danger { background:var(--c-danger) }
+.d-err { background:transparent; border:1.5px solid var(--c-danger) }
+.spin { flex:none; width:10px; height:10px; border-radius:50%; border:1.5px solid color-mix(in srgb, var(--fg) 25%, transparent); border-top-color:var(--fg); animation:spin .8s linear infinite }
+@keyframes spin { to { transform:rotate(360deg) } }
+.arrows { flex:none; font-size:11px; color:var(--dim) }
+.err-text { color:var(--c-danger); font-size:11.5px }
+.pill { flex:none; font-size:10.5px; padding:0 6px; border-radius:8px; background:var(--hover); line-height:16px }
+.p-ok { color:var(--c-ok) } .p-warn { color:var(--c-warn) } .p-danger { color:var(--c-danger) } .p-dim { color:var(--dim) } .p-info { color:var(--c-info) }
+.cnt { font-size:11px; color:var(--dim); min-width:16px; text-align:right }
+.code { flex:none; width:12px; text-align:center; font-weight:700; font-size:11px }
+.st-M { color:var(--c-warn) } .st-A, .st-q { color:var(--c-ok) } .st-D { color:var(--c-danger); text-decoration:line-through } .st-R, .st-C { color:var(--c-info) } .st-U { color:var(--c-conflict) } .st-T { color:var(--c-purple) }
+.code.st-D { text-decoration:none }
+.add, .del { font-size:11px } .add { color:var(--c-ok) } .del { color:var(--c-danger) }
+/* sezioni e alberi */
+details > summary { list-style:none } summary::-webkit-details-marker { display:none }
+.stack > details > summary { cursor:pointer; display:flex; align-items:center; gap:6px; padding:4px 2px; user-select:none }
+.stack > details > summary::before { content:''; width:6px; height:6px; border-right:1.5px solid var(--dim); border-bottom:1.5px solid var(--dim); transform:rotate(-45deg); transition:transform .12s; margin:0 4px 0 2px }
+.stack > details[open] > summary::before { transform:rotate(45deg) }
+.stitle { font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+summary .cnt { margin-left:auto }
+.dir-row { user-select:none } .dir-row .cnt { margin-left:auto }
+/* schede */
+.tabs { display:flex; gap:2px; padding:0 8px; border-bottom:1px solid var(--line); flex:none }
+.tab { font:inherit; font-size:12.5px; background:none; border:0; color:var(--dim); padding:7px 8px 6px; cursor:pointer; border-bottom:2px solid transparent; display:inline-flex; gap:6px; align-items:center }
+.tab:hover { color:var(--fg) } .tab.on { color:var(--fg); border-bottom-color:var(--primary) }
+.tab-n { font-size:10.5px; padding:0 6px; border-radius:8px; background:var(--hover); line-height:16px }
+/* riepilogo, note, schede contenuto */
+.chips { display:flex; flex-wrap:wrap; gap:4px } .chips:empty { display:none }
 .chip { font-size:11px; padding:1px 8px; border-radius:10px; border:1px solid var(--line); color:var(--dim) }
 .chip.c-warn { color:var(--c-warn); border-color:color-mix(in srgb, var(--c-warn) 45%, transparent) } .chip.c-danger { color:var(--c-danger); border-color:color-mix(in srgb, var(--c-danger) 50%, transparent) }
 .chip.c-info { color:var(--c-info); border-color:color-mix(in srgb, var(--c-info) 45%, transparent) } .chip.c-ok { color:var(--c-ok); border-color:color-mix(in srgb, var(--c-ok) 45%, transparent) }
-.list { display:flex; flex-direction:column }
-.item { padding:4px 8px; cursor:pointer } .item:hover { background:var(--hover) }
-.item.cur { background:var(--sel) }
-.list > .item { margin:0 -14px; padding:4px 14px }
-.title { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.desc { font-size:11.5px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.repo { padding-top:6px; padding-bottom:6px } .repo .desc { margin-top:2px; gap:6px }
-.dot { flex:none; width:8px; height:8px; border-radius:50% } .spin { flex:none; width:8px; height:8px; box-sizing:border-box; border-radius:50%; border:1.5px solid color-mix(in srgb, var(--orca-foreground) 25%, transparent); border-top-color:var(--orca-foreground); animation:spin .8s linear infinite } @keyframes spin { to { transform:rotate(360deg) } } .d-ok { background:#73c991 } .d-warn { background:#e2c08d } .d-info { background:#6cb6ff }
-.d-danger { background:#f0705f } .d-err { background:transparent; border:1.5px solid #f0705f; box-sizing:border-box }
-.arrows { flex:none; font:11.5px ui-monospace,monospace; color:var(--dim) } .branch { color:var(--orca-foreground); opacity:.85 }
-.err-text { color:var(--c-danger) }
-.branch { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.pill { flex:none; font:11px ui-monospace,monospace; padding:0 6px; border-radius:8px; background:var(--hover) }
-.p-ok { color:var(--c-ok) } .p-warn { color:var(--c-warn) } .p-danger { color:var(--c-danger) } .p-dim { color:var(--dim) }
-.ficon { flex:none; display:inline-flex } .ficon svg { display:block }
-.code { flex:none; width:14px; text-align:right; font:700 11px ui-monospace,monospace }
-.st-M { color:var(--c-warn) } .st-A, .st-q { color:var(--c-ok) } .st-D { color:var(--c-danger) } .st-R, .st-C { color:var(--c-info) } .st-U { color:var(--c-conflict) } .st-T { color:var(--c-purple) }
-.frow { display:flex; align-items:center; gap:6px } .fname { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis }
-.add, .del { flex:none; font:11px ui-monospace,monospace; opacity:.85 } .add { color:var(--c-ok) } .del { color:var(--c-danger) }
-summary { cursor:pointer; display:flex; align-items:center; gap:6px; padding:3px 0; list-style:none; user-select:none }
-summary::-webkit-details-marker { display:none }
-summary::before { content:'›'; flex:none; width:10px; font-size:14px; line-height:1; color:var(--dim); transition:transform .1s }
-details[open] > summary::before { transform:rotate(90deg) }
-.stitle { font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.cnt { margin-left:auto; font-size:11px; font-weight:600; color:var(--dim) }
-.tree > details > summary .stitle { text-transform:none; letter-spacing:0; font-size:12.5px; font-weight:500 }
-.tabs { display:flex; border-bottom:1px solid var(--line) }
-.tab { font:inherit; background:none; border:0; color:var(--dim); padding:5px 10px; cursor:pointer; border-bottom:2px solid transparent }
-.tab.on { color:var(--orca-foreground); border-bottom-color:var(--orca-foreground) }
-.note { padding:6px 8px; border-radius:6px; font-size:12px; white-space:pre-wrap }
-.note.err { background:rgba(248,81,73,.2) } .note.warn { background:rgba(210,153,34,.2) } .note.ok { background:rgba(63,185,80,.2) }
-.confirm { padding:6px 8px; border-radius:6px; background:var(--hover) }
-.diffbox { display:flex; flex-direction:column; gap:6px; margin-top:4px }
-.row.wrap { flex-wrap:wrap }
-.vsplit { height:6px; margin:-2px 0; cursor:row-resize; border-radius:3px; background:var(--line); flex:none; touch-action:none }
-.vsplit:hover { background:#2f6feb }
-.gdetail { overflow:auto; min-height:80px; padding-right:12px; box-sizing:border-box; scrollbar-gutter:stable }
-.cmsg-one { font-size:12px; opacity:.9 }
-.gscroll { overflow:auto; scrollbar-gutter:stable; min-height:80px; container-type:inline-size; border:1px solid var(--line); border-radius:6px }
+.note { padding:6px 8px; border-radius:var(--radius); font-size:12px; white-space:pre-wrap; cursor:default }
+.note.err { background:color-mix(in srgb, var(--c-danger) 18%, transparent) } .note.warn { background:color-mix(in srgb, var(--c-warn) 18%, transparent); cursor:pointer } .note.ok { background:color-mix(in srgb, var(--c-ok) 18%, transparent) }
+.card { display:flex; flex-direction:column; gap:6px; padding:8px; border:1px solid var(--line); border-radius:var(--radius); background:color-mix(in srgb, var(--fg) 3%, transparent) }
+.card-head, .card-row { display:flex; align-items:center; gap:6px; min-width:0 }
+.card.card-row { flex-direction:row }
+/* grafo */
+.gview { flex:1; min-height:0; display:flex; flex-direction:column; gap:6px }
+.gscroll { overflow:auto; scrollbar-gutter:stable; min-height:80px; container-type:inline-size; border:1px solid var(--line); border-radius:var(--radius) }
 .ginner { position:relative }
 .gsvg { position:absolute; left:0; top:0; overflow:hidden; pointer-events:none }
-.grow { display:flex; align-items:center; gap:6px; box-sizing:border-box; padding-right:8px; cursor:pointer; white-space:nowrap }
-.grow:hover { background:var(--hover) } .grow.cur { background:var(--sel) }
-.gsub { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis } .grow.unc .gsub { font-style:italic; opacity:.8 }
-.gmeta { display:none; font-size:11.5px; color:var(--dim) } .gmeta.mono { font-family:ui-monospace,monospace }
-@container (min-width: 560px) { .gmeta { display:inline } }
-.ref { font-size:11px; padding:0 7px; border-radius:9px; border:1px solid var(--line); color:var(--dim); max-width:150px; overflow:hidden; text-overflow:ellipsis; flex:none }
+.grow-line { display:flex; align-items:center; gap:6px; padding-right:8px; cursor:pointer; white-space:nowrap }
+.grow-line:hover { background:var(--hover) } .grow-line.cur { background:var(--sel); color:var(--sel-fg) }
+.gsub { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis } .grow-line.unc .gsub { font-style:italic; opacity:.8 }
+.gmeta { display:none; font-size:11.5px; color:var(--dim) }
+@container (min-width: 520px) { .gmeta { display:inline } }
+.more { display:flex; justify-content:center; padding:6px }
+.ref { font-size:10.5px; padding:0 7px; border-radius:9px; border:1px solid var(--line); color:var(--dim); max-width:150px; overflow:hidden; text-overflow:ellipsis; flex:none; line-height:16px }
 .ref.head { color:var(--c-info); border-color:color-mix(in srgb, var(--c-info) 60%, transparent) } .ref.remote { color:var(--c-purple); border-color:color-mix(in srgb, var(--c-purple) 55%, transparent) }
 .ref.tag { color:var(--c-warn); border-color:color-mix(in srgb, var(--c-warn) 55%, transparent) } .ref.cur { font-weight:700 }
-.tree { margin-left:10px; padding-left:6px; border-left:1px solid var(--line) }
-.cmsg { margin:0; white-space:pre-wrap; font:12px ui-monospace,monospace; opacity:.9 }
-.histlist { max-height:30vh; overflow:auto }
-.filter { flex:1; min-width:0; font:inherit; font-size:12px; padding:3px 8px; border-radius:6px; color:inherit; background:transparent; border:1px solid var(--line) }
-.filter:focus { outline:1px solid var(--c-info); outline-offset:-1px }
+.gdetail { overflow:auto; min-height:80px; padding:2px 4px 8px 0; scrollbar-gutter:stable }
+.vsplit { height:5px; cursor:row-resize; border-radius:3px; background:var(--line); flex:none; touch-action:none }
+.vsplit:hover { background:var(--primary) }
+.cmsg { margin:0; white-space:pre-wrap; font:12px var(--orca-font-mono, ui-monospace, monospace); opacity:.9 }
+.cmsg-one { font-size:12.5px }
+.tip { display:none; position:fixed; z-index:1002; max-width:280px; padding:4px 8px; border-radius:5px; font-size:12px; line-height:1.35; white-space:pre-line;
+  pointer-events:none; color:var(--pop-fg); background:var(--pop); border:1px solid var(--line); box-shadow:0 2px 8px rgba(0,0,0,.4) }
 `;
 document.head.append(h('style', {}, STYLE));
 
-// avvio: preferenze salvate, primo caricamento, eventi, auto-refresh
+// avvio: preferenze salvate, icone, primo caricamento, eventi, auto-refresh
 void (async () => {
   S.onlyDirty = (await orca.storage.get('onlyDirty')) === true;
   const savedTab = await orca.storage.get('tab');
-  if (
-    savedTab === 'changes' ||
-    savedTab === 'files' ||
-    savedTab === 'branches' ||
-    savedTab === 'graph'
-  )
+  if (savedTab === 'changes' || savedTab === 'files' || savedTab === 'branches' || savedTab === 'graph')
     S.tab = savedTab;
   S.graphRemotes = (await orca.storage.get('graphRemotes')) !== false;
   S.fileView = (await orca.storage.get('fileView')) === 'flat' ? 'flat' : 'tree';
@@ -1789,13 +2060,17 @@ void (async () => {
     closed?: string[];
   } | null;
   if (Array.isArray(view?.closed)) S.closed = new Set(view.closed);
+  if (typeof view?.scroll === 'number') scrollMemo.set('list', view.scroll);
   render();
+  // Icone dal tema installato (Material): senza, restano le icone a tratto.
+  void req('icons.theme')
+    .then((r) => {
+      iconThemes = r;
+      render();
+    })
+    .catch(() => undefined);
   await refresh();
-  if (view?.selected && S.repos.some((r) => r.path === view.selected)) {
-    if (typeof view.scroll === 'number') restoreScroll = view.scroll;
-    await select(view.selected);
-  }
-  app.addEventListener('scroll', saveView);
+  if (view?.selected && S.repos.some((r) => r.path === view.selected)) await select(view.selected);
   let debounce: ReturnType<typeof setTimeout> | undefined;
   orca.on('workspace.changed', () => {
     clearTimeout(debounce);

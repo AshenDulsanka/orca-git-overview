@@ -120,6 +120,15 @@ npm install && npm run typecheck
   workspace name differs from its folder name (the upstream version then listed no repos at all).
 - Repos are searched three levels deep from a home repo's parent folder.
 - New **Files** tab, and files and diffs of repos outside the active workspace open in it.
+- The active workspace is matched by the id Orca reports, so many `main` checkouts on `main` are no
+  longer ambiguous.
+- Redesigned panel: the repo list is grouped by folder (`area/repo`) in collapsible groups with change
+  and behind counts, plus a repo filter. Clicking a repo opens its own view (back arrow, repo switcher,
+  branch and status, then the tabs), and every tab uses the full panel height, the graph included.
+- File and folder icons come from the icon theme installed in Orca (Material Icons when installed,
+  with its light variant on light themes), read from Orca's plugin folder; without one, plain icons.
+- Dropdowns are drawn by the panel with Orca's theme colours (the native select was unreadable in dark
+  themes).
 
 ## License
 
