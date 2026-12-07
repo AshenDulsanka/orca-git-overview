@@ -283,9 +283,56 @@ async function refresh(): Promise<void> {
 
 let emptyRetries = 0;
 
+/** Last repo statuses seen per scanned folder: switching back shows them at once. */
+const listCache = new Map<string, RepoStatus[]>();
+let switchSeq = 0;
+
+const placeholder = (name: string, path: string): RepoStatus => ({
+  name,
+  path,
+  branch: '',
+  detached: false,
+  upstream: null,
+  ahead: 0,
+  behind: 0,
+  staged: 0,
+  unstaged: 0,
+  untracked: 0,
+  conflicts: 0,
+  stash: 0,
+  lastCommitAt: null,
+  lastCommitSubject: '',
+  pending: true,
+});
+
+/** The focused workspace changed: the repo names come back in milliseconds, statuses follow. */
+async function switchRoot(): Promise<void> {
+  const seq = ++switchSeq;
+  try {
+    const n = await req('repos.names');
+    if (seq !== switchSeq) return;
+    if (n.root && n.root !== S.root) {
+      const seen = new Map((listCache.get(n.root) ?? []).map((r) => [r.name, r]));
+      S.note = '';
+      S.root = n.root;
+      S.source = n.source;
+      S.failure = null;
+      S.repos = n.repos.map((r) => seen.get(r.name) ?? placeholder(r.name, r.path));
+      if (S.selected && !S.repos.some((r) => r.path === S.selected)) resetDetail(null);
+      render();
+    }
+  } catch {
+    /* il refresh completo qui sotto mostrerà l'errore */
+  }
+  void refresh();
+}
+
 async function refreshOnce(): Promise<void> {
   try {
+    const seq = switchSeq;
     const a = await req('repos.list');
+    // The workspace changed meanwhile: this answer is for the old one, and a fresh refresh follows.
+    if (seq !== switchSeq) return;
     // Right after a reload Orca may not know the active workspace yet: try again a few times.
     if (!a.root && emptyRetries < 5) {
       emptyRetries++;
@@ -295,6 +342,7 @@ async function refreshOnce(): Promise<void> {
     if (S.root && S.root !== a.root) S.note = '';
     S.repos = a.repos;
     S.root = a.root;
+    if (a.root) listCache.set(a.root, a.repos);
     S.source = a.source;
     S.tookMs = a.tookMs;
     S.failure = null;
@@ -366,10 +414,69 @@ function saveView(): void {
   }, 250);
 }
 
+let watchToken = 0;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Without a folder watcher (unsupported here), how often the open repo is checked instead. */
+const POLL_FALLBACK_MS = 10_000;
+
+/** What is on screen for the open repo, loaded again: status, Changes, Files, Graph, Search. */
+function reloadOpenRepo(path: string): void {
+  if (S.selected !== path) return;
+  void refresh(); // stato dei repo, Changes, e Files/Graph se aperti (vedi refreshOnce)
+  // What is not on screen is dropped, so opening that tab later loads it fresh.
+  if (S.tab === 'search') {
+    if (S.searchQuery.trim()) void runSearch(path, true);
+  } else S.search = null;
+  if (S.tab !== 'graph') S.graph = null;
+  void loadBranches(path);
+}
+
+/** Branch list of the open repo (Branches tab, Graph's branch menu). */
+async function loadBranches(path: string): Promise<void> {
+  try {
+    const b = await req('repo.branches', { path });
+    if (S.selected !== path) return;
+    S.branches = b.branches;
+    render();
+  } catch {
+    /* repo non più valido: il prossimo refresh lo toglie */
+  }
+}
+
+/**
+ * Keeps the open repo's view in step with its files: long-polls `repo.wait`, which answers as soon
+ * as something in the repo changes. Ends when another repo is opened or the list is shown.
+ */
+async function watchLoop(path: string): Promise<void> {
+  const token = ++watchToken;
+  const live = () => token === watchToken && S.selected === path;
+  let cursor: { version: number; gen: string } | undefined;
+  let lost = false;
+  while (live()) {
+    try {
+      const r = await req('repo.wait', cursor ? { path, ...cursor } : { path }, 40_000);
+      if (!live()) return;
+      // A failed call (worker restarted) may have hidden changes: reload once it answers again.
+      if (r.changed || lost) reloadOpenRepo(path);
+      lost = false;
+      cursor = { version: r.version, gen: r.gen };
+      if (!r.watching) {
+        await sleep(POLL_FALLBACK_MS);
+        if (live()) reloadOpenRepo(path);
+      }
+    } catch {
+      lost = true;
+      cursor = undefined;
+      await sleep(3_000); // worker restarting: try again shortly
+    }
+  }
+}
+
 async function select(path: string): Promise<void> {
   resetDetail(path);
   saveView();
   render();
+  void watchLoop(path);
   void loadFiles(path);
   if (S.tab === 'graph') void loadGraph(path);
   if (S.tab === 'files') void loadTree(path);
@@ -1073,7 +1180,7 @@ function repoRow(r: RepoStatus, depth: number): HTMLElement {
     },
     S.fetching.has(r.path)
       ? h('span', { class: 'spin', title: t('fetchRunning') })
-      : h('span', { class: `dot d-${state}` }),
+      : h('span', { class: r.pending ? 'dot d-pending' : `dot d-${state}` }),
     h('span', { class: 'rname' }, leaf(r.name)),
     r.error
       ? h('span', { class: 'err-text trunc' }, t('errorPrefix', { msg: r.error.split('\n')[0] }))
@@ -2029,6 +2136,7 @@ function viewRepo(repo: RepoStatus): HTMLElement {
               S.tab = id;
               void orca.storage.set('tab', id);
               if (id === 'graph' && !S.graph) void loadGraph(repo.path);
+              if (id === 'branches' || id === 'graph') void loadBranches(repo.path);
               if (id === 'files') void loadTree(repo.path); // never reuse a stale tree
               if (id === 'search' && S.search?.path !== repo.path) void runSearch(repo.path);
               render();
@@ -2239,6 +2347,7 @@ img.ticon { object-fit:contain }
 .dot { flex:none; width:8px; height:8px; border-radius:50% }
 .d-ok { background:var(--c-ok) } .d-warn { background:var(--c-warn) } .d-info { background:var(--c-info) } .d-danger { background:var(--c-danger) }
 .d-err { background:transparent; border:1.5px solid var(--c-danger) }
+.d-pending { background:transparent; border:1.5px solid var(--dim); opacity:.6 }
 .spin { flex:none; width:10px; height:10px; border-radius:50%; border:1.5px solid color-mix(in srgb, var(--fg) 25%, transparent); border-top-color:var(--fg); animation:spin .8s linear infinite }
 @keyframes spin { to { transform:rotate(360deg) } }
 .arrows { flex:none; font-size:11px; color:var(--dim) }
@@ -2343,11 +2452,9 @@ void (async () => {
     .catch(() => undefined);
   await refresh();
   if (view?.selected && S.repos.some((r) => r.path === view.selected)) await select(view.selected);
-  let debounce: ReturnType<typeof setTimeout> | undefined;
-  orca.on('workspace.changed', () => {
-    clearTimeout(debounce);
-    debounce = setTimeout(() => void refresh(), 300);
-  });
+  // Switching workspace: show the new folder's repos at once (names, plus the last statuses seen
+  // there), then load fresh statuses.
+  orca.on('workspace.changed', () => void switchRoot());
   const sec = await orca.settings.get('refreshSeconds');
   if (typeof sec === 'number' && sec > 0) {
     // setTimeout riarmato a fine giro: se un giro dura più dell'intervallo non si sovrappongono.

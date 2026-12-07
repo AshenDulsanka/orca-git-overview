@@ -16,6 +16,8 @@ export interface RepoStatus {
   lastCommitAt: number | null;
   lastCommitSubject: string;
   error?: string;
+  /** Panel only: shown before its status has loaded. */
+  pending?: boolean;
 }
 
 /** Esito del fetch di un repo: `error` assente = riuscito. */
@@ -96,6 +98,8 @@ export interface GraphCommit extends Commit {
 
 declare module 'orca' {
   interface PluginRequests {
+    /** The scanned folder and its repo names only (no git): answers in milliseconds. */
+    'repos.names': { output: { root: string; source: string; repos: { name: string; path: string }[] } };
     'repos.list': {
       output: { root: string; source: string; repos: RepoStatus[]; tookMs: number };
     };
@@ -179,6 +183,15 @@ declare module 'orca' {
       output: { diff: string; truncated: boolean };
     };
     'repo.open': { input: { path: string }; output: { opened: boolean } };
+    /**
+     * Long poll: answers when the repo's files change (`changed`), or after about 25 s. Pass the
+     * `version` of the last answer; none (first call) answers at once with the current one.
+     * `watching` false: this machine cannot watch the folder, so the panel polls on a timer.
+     */
+    'repo.wait': {
+      input: { path: string; version?: number; gen?: string };
+      output: { version: number; gen: string; changed: boolean; watching: boolean };
+    };
     /** The installed icon theme (Material when present), dark and light variants; null when none. */
     'icons.theme': {
       output: {

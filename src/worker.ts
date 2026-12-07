@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { watch, type FSWatcher } from 'node:fs';
 import {
   appendFile,
   lstat,
@@ -46,7 +48,7 @@ const GIT_ENV = {
 const MAX_FILES = 2000;
 const GRAPH_MAX = 2000;
 /** Code separate: un fetch lento su ssh non deve far aspettare lo stato dei repo. */
-const readSlot = createLimiter(6);
+const readSlot = createLimiter(12);
 const fetchSlot = createLimiter(3);
 
 /**
@@ -109,7 +111,7 @@ export function clampLimit(limit: unknown, max = 5000): number {
 
 export function parseStatus(
   out: string,
-): Omit<RepoStatus, 'name' | 'path' | 'stash' | 'lastCommitAt' | 'lastCommitSubject'> {
+): Omit<RepoStatus, 'name' | 'path' | 'lastCommitAt' | 'lastCommitSubject'> {
   const r = {
     branch: '',
     detached: false,
@@ -120,6 +122,7 @@ export function parseStatus(
     unstaged: 0,
     untracked: 0,
     conflicts: 0,
+    stash: 0,
   };
   for (const line of out.split('\n')) {
     if (line.startsWith('# branch.head ')) {
@@ -133,7 +136,8 @@ export function parseStatus(
         r.ahead = Number(m[1]);
         r.behind = Number(m[2]);
       }
-    } else if (line.startsWith('1 ') || line.startsWith('2 ')) {
+    } else if (line.startsWith('# stash ')) r.stash = Number(line.slice(8)) || 0;
+    else if (line.startsWith('1 ') || line.startsWith('2 ')) {
       if (line[2] !== '.') r.staged++;
       if (line[3] !== '.') r.unstaged++;
     } else if (line.startsWith('u ')) r.conflicts++;
@@ -145,9 +149,9 @@ export function parseStatus(
 async function repoStatus(root: string, name: string): Promise<RepoStatus> {
   const path = join(root, name);
   try {
-    const [st, stash, log] = await Promise.all([
-      git(path, ['status', '--porcelain=v2', '--branch']),
-      git(path, ['stash', 'list']),
+    // --show-stash (git 2.35+): the stash count comes with the status, one command less per repo.
+    const [st, log] = await Promise.all([
+      git(path, ['status', '--porcelain=v2', '--branch', '--show-stash']),
       git(path, ['log', '-1', '--format=%ct%x09%s']).catch(() => ''),
     ]);
     const [ct, ...subj] = log.trim().split('\t');
@@ -155,7 +159,6 @@ async function repoStatus(root: string, name: string): Promise<RepoStatus> {
       name,
       path,
       ...parseStatus(st),
-      stash: stash.split('\n').filter(Boolean).length,
       lastCommitAt: ct ? Number(ct) * 1000 : null,
       lastCommitSubject: subj.join('\t'),
     };
@@ -744,6 +747,28 @@ export async function realInside(dir: string, rel: string): Promise<string | nul
 
 const MAX_ICON_BYTES = 256 << 10;
 
+/**
+ * Whether a change reported by the folder watcher matters to the panel. `name` is relative to the
+ * repo (either slash). Inside `.git` only what changes status, branches or history counts (index,
+ * HEAD, refs, a fetch); git's object store and logs do not. The plugin's own previews and dependency
+ * folders never count. Null (the platform did not say which file): counts.
+ */
+export function isRelevantChange(name: string | null | undefined): boolean {
+  if (!name) return true;
+  const p = String(name).replace(/\\/g, '/');
+  const top = p.split('/')[0];
+  if (top === PREVIEW_DIR || top === 'node_modules') return false;
+  if (top !== '.git') return true;
+  const rest = p.slice(5);
+  return (
+    rest === 'index' ||
+    rest === 'HEAD' ||
+    rest === 'FETCH_HEAD' ||
+    rest === 'packed-refs' ||
+    rest.startsWith('refs/')
+  );
+}
+
 /** Search limits: the panel stays responsive on big repos. */
 const MAX_QUERY = 500;
 const MAX_HITS = 2000;
@@ -808,6 +833,14 @@ export function parseGrep(out: string): SearchHit[] {
     hits.push({ path, line, text, spans: shown, ...(cut ? { cut } : {}) });
   }
   return hits;
+}
+
+/** What `deactivate` must stop: timers and folder watchers started by `activate`. */
+const cleanups: (() => void)[] = [];
+
+/** Orca stops the plugin (or a test ends): stop timers and close every folder watcher. */
+export function deactivate(): void {
+  for (const stop of cleanups.splice(0)) stop();
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -918,6 +951,101 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { icons };
   });
 
+  // ---- live refresh: a folder watcher per repo the panel is looking at. The panel long-polls
+  // `repo.wait`; the answer comes as soon as something in the repo changes, or after WAIT_MS.
+  const WAIT_MS = 25_000;
+  const SETTLE_MS = 250; // a save or a git command touches many files: answer once, after a pause
+  const IDLE_MS = 90_000; // nobody waited this long: stop watching
+  interface RepoWatch {
+    watcher: FSWatcher | null;
+    /** New for every watcher: a version from an older watcher (worker restart, idle sweep) never matches. */
+    gen: string;
+    version: number;
+    waiters: Set<() => void>;
+    timer: ReturnType<typeof setTimeout> | undefined;
+    lastWait: number;
+  }
+  const watches = new Map<string, RepoWatch>();
+
+  function watchRepo(path: string): RepoWatch {
+    let w = watches.get(path);
+    if (w) return w;
+    const entry: RepoWatch = { watcher: null, gen: randomUUID(), version: 0, waiters: new Set(), timer: undefined, lastWait: Date.now() };
+    w = entry;
+    const wake = () => {
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => {
+        entry.version++;
+        for (const resolve of entry.waiters) resolve();
+        entry.waiters.clear();
+      }, SETTLE_MS);
+    };
+    try {
+      entry.watcher = watch(path, { recursive: true }, (_event, name) => {
+        if (isRelevantChange(name as string | null)) wake();
+      });
+      entry.watcher.on('error', () => {
+        entry.watcher?.close();
+        entry.watcher = null; // the panel falls back to its timed waits
+      });
+    } catch {
+      entry.watcher = null; // recursive watching not available here
+    }
+    watches.set(path, entry);
+    return entry;
+  }
+
+  // Close watchers nobody has waited on for a while (the panel moved to another repo or closed).
+  const sweep = setInterval(() => {
+    for (const [path, w] of watches)
+      if (Date.now() - w.lastWait > IDLE_MS && w.waiters.size === 0) {
+        w.watcher?.close();
+        clearTimeout(w.timer);
+        watches.delete(path);
+      }
+  }, 30_000);
+
+  cleanups.push(() => {
+    clearInterval(sweep);
+    for (const w of watches.values()) {
+      w.watcher?.close();
+      clearTimeout(w.timer);
+      for (const resolve of w.waiters) resolve();
+    }
+    watches.clear();
+  });
+
+  orca.panels.handle('repo.wait', async ({ path, version, gen }) => {
+    await assertRepo(path);
+    const w = watchRepo(path);
+    w.lastWait = Date.now();
+    const cursor = typeof version === 'number';
+    if (!cursor || gen !== w.gen || version !== w.version)
+      return { version: w.version, gen: w.gen, changed: cursor, watching: !!w.watcher };
+    if (!w.watcher) return { version: w.version, gen: w.gen, changed: false, watching: false };
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timeout);
+        w.waiters.delete(done);
+        resolve();
+      };
+      const timeout = setTimeout(done, WAIT_MS);
+      w.waiters.add(done);
+    });
+    w.lastWait = Date.now();
+    return { version: w.version, gen: w.gen, changed: w.version !== version, watching: true };
+  });
+
+  // Fast first answer when the workspace changes: the repos of the new folder, no git at all.
+  orca.panels.handle('repos.names', async () => {
+    const { root, source } = await resolveRoot(orca);
+    const names = await repoNames(root);
+    known.clear();
+    const repos = names.map((name) => ({ name, path: join(root, name) }));
+    for (const r of repos) known.set(r.path, r.name);
+    return { root, source, repos };
+  });
+
   orca.panels.handle('repos.list', async () => {
     const t0 = Date.now();
     const { root, source, repos } = await scanRepos();
@@ -927,7 +1055,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Aggiornamento periodico (solo lettura: `git status`, nessun fetch) anche a pannello chiuso.
   void updateStatusBar();
-  setInterval(() => void updateStatusBar(), STATUS_BAR_POLL_MS);
+  const statusTimer = setInterval(() => void updateStatusBar(), STATUS_BAR_POLL_MS);
+  cleanups.push(() => clearInterval(statusTimer));
 
   orca.panels.handle('repo.files', async ({ path }) => {
     await assertRepo(path);

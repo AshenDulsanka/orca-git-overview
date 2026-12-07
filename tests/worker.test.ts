@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   findRepos,
+  isRelevantChange,
   GREP_COLORS,
   parseGrep,
   ensureIgnored,
@@ -31,6 +32,7 @@ test('parseStatus: branch, upstream, ahead/behind e conteggi', () => {
     '# branch.head develop',
     '# branch.upstream origin/develop',
     '# branch.ab +2 -1',
+    '# stash 3',
     '1 M. N... 100644 100644 100644 a b staged.ts',
     '1 .M N... 100644 100644 100644 a b dirty.ts',
     '1 MM N... 100644 100644 100644 a b both.ts',
@@ -42,6 +44,7 @@ test('parseStatus: branch, upstream, ahead/behind e conteggi', () => {
   assert.equal(s.upstream, 'origin/develop');
   assert.deepEqual([s.ahead, s.behind], [2, 1]);
   assert.deepEqual([s.staged, s.unstaged, s.untracked, s.conflicts], [2, 2, 1, 1]);
+  assert.equal(s.stash, 3);
   assert.equal(parseStatus('# branch.head (detached)').detached, true);
 });
 
@@ -322,4 +325,11 @@ test('parseGrep: real git grep output with the plugin flags, despite other colou
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('isRelevantChange: file edits and git state count; git objects, previews and node_modules do not', () => {
+  for (const yes of ['src/a.ts', 'README.md', '.git/index', '.git/HEAD', '.git\refs\heads\main', '.git/FETCH_HEAD', '.git/packed-refs', '.github/ci.yml', null, ''])
+    assert.equal(isRelevantChange(yes), true, String(yes));
+  for (const no of ['.git/objects/ab/cdef', '.git/logs/HEAD', '.git/index.lock', '.orca-overview/files/x.ts', 'node_modules/pkg/index.js', 'node_modules'])
+    assert.equal(isRelevantChange(no), false, no);
 });

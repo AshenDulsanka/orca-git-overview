@@ -15,3 +15,17 @@ declare module 'orca/worker' {
     settings: { get(key: string): Promise<unknown> }
   }
 }
+
+// Test kit used by tests/watch.test.ts (`orca plugin test` resolves it to what Orca ships).
+declare module 'orca/testing' {
+  export interface MockHost {
+    respond(method: string, result: unknown): void;
+    readonly calls: readonly { method: string; params: unknown }[];
+  }
+  export interface TestWorker {
+    request(name: string, input?: unknown): Promise<unknown>;
+    deactivate(): void;
+  }
+  export function mockHost(options?: Record<string, unknown>): MockHost;
+  export function mountWorker(module: unknown, options?: { host?: MockHost }): Promise<TestWorker>;
+}
