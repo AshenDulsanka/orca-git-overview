@@ -60,12 +60,12 @@ export interface Branch {
   at: number | null;
 }
 
-/** One matching line of a repo search. `at` = index of the first match in `text`. */
+/** One matching line of a repo search. `spans` = the matches in `text`, as [start, end). */
 export interface SearchHit {
   path: string;
   line: number;
-  at: number;
   text: string;
+  spans: [number, number][];
   /** Characters cut from the start of a long line. */
   cut?: number;
 }
@@ -117,7 +117,15 @@ declare module 'orca' {
      */
     'repo.search': {
       input: { path: string; query: string; matchCase: boolean; regex: boolean; word: boolean };
-      output: { hits: SearchHit[]; truncated: boolean; error?: string };
+      output: {
+        hits: SearchHit[];
+        /** More results than shown overall. */
+        truncated: boolean;
+        /** Files where git stopped at `perFileLimit` matching lines. */
+        cappedFiles?: string[];
+        perFileLimit?: number;
+        error?: string;
+      };
     };
     /** Every tracked file plus new files that are not ignored (`git ls-files`), sorted. */
     'repo.tree': {

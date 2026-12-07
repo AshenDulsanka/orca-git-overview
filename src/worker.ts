@@ -750,28 +750,62 @@ const MAX_HITS = 2000;
 const MAX_HITS_PER_FILE = 100;
 const MAX_LINE = 400;
 
+/** Match markers of `git grep --color=always` with `color.grep.match` = `bold red` (see `GREP_COLORS`). */
+const MARK_ON = '\x1b[1;31m';
+const MARK_OFF = '\x1b[m';
+/** Every other colour slot plain, so the user's git config cannot add other codes. */
+export const GREP_COLORS = [
+  'color.grep.match=bold red',
+  'color.grep.context=normal',
+  'color.grep.selected=normal',
+  'color.grep.filename=normal',
+  'color.grep.lineNumber=normal',
+  'color.grep.column=normal',
+  'color.grep.function=normal',
+  'color.grep.separator=normal',
+].flatMap((c) => ['-c', c]);
+
 /**
- * Output of `git grep -z -n --column`: `path\0line\0column\0text` per line. `col` is the 1-based
- * byte column of the first match. Long lines are cut around the match (`cut` = chars removed
- * before `text`), so the panel can still place the highlight.
+ * Output of `git grep -z -n --color=always` with `GREP_COLORS`: `path\0line\0text\n` per matching
+ * line, every match inside `text` wrapped in `MARK_ON` ... `MARK_OFF`. Read field by field (a path
+ * may contain a line feed; a line of text cannot). `spans` are the matches as [start, end) in the
+ * shown text, so the panel never runs the regex itself. Long lines are cut around the first match
+ * (`cut` = characters removed before `text`). A record cut short (output limit) is dropped.
  */
 export function parseGrep(out: string): SearchHit[] {
   const hits: SearchHit[] = [];
-  for (const rec of out.split('\n')) {
-    if (!rec) continue;
-    const [path, ln, col, ...rest] = rec.split('\0');
-    const line = Number(ln);
-    const column = Number(col);
-    if (!path || !Number.isInteger(line) || !Number.isInteger(column)) continue;
-    let text = rest.join('\0').replace(/\r$/, ''); // file con fine riga CRLF
-    // byte -> carattere: la colonna di git conta i byte UTF-8.
-    const at = Buffer.from(text, 'utf8').subarray(0, Math.max(0, column - 1)).toString('utf8').length;
+  let pos = 0;
+  while (pos < out.length) {
+    const a = out.indexOf('\0', pos);
+    const b = a < 0 ? -1 : out.indexOf('\0', a + 1);
+    const end = b < 0 ? -1 : out.indexOf('\n', b + 1);
+    if (end < 0) break;
+    const path = out.slice(pos, a);
+    const line = Number(out.slice(a + 1, b));
+    const raw = out.slice(b + 1, end).replace(/\r$/, ''); // file con fine riga CRLF
+    pos = end + 1;
+    if (!path || !Number.isInteger(line)) continue;
+    let text = '';
+    const spans: [number, number][] = [];
+    for (let k = 0; k < raw.length; ) {
+      if (raw.startsWith(MARK_ON, k)) {
+        const close = raw.indexOf(MARK_OFF, k + MARK_ON.length);
+        const m = raw.slice(k + MARK_ON.length, close < 0 ? raw.length : close);
+        if (m) spans.push([text.length, text.length + m.length]);
+        text += m;
+        k = close < 0 ? raw.length : close + MARK_OFF.length;
+      } else if (raw.startsWith(MARK_OFF, k)) k += MARK_OFF.length;
+      else text += raw[k++];
+    }
     let cut = 0;
     if (text.length > MAX_LINE) {
-      cut = Math.max(0, at - 80);
+      cut = Math.max(0, (spans[0]?.[0] ?? 0) - 80);
       text = text.slice(cut, cut + MAX_LINE);
     }
-    hits.push({ path, line, at: at - cut, text, ...(cut ? { cut } : {}) });
+    const shown = spans
+      .map(([x, y]): [number, number] => [x - cut, Math.min(y - cut, text.length)])
+      .filter(([x, y]) => x >= 0 && y > x);
+    hits.push({ path, line, text, spans: shown, ...(cut ? { cut } : {}) });
   }
   return hits;
 }
@@ -1083,10 +1117,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const args = [
       '-c',
       'core.quotepath=false',
+      ...GREP_COLORS,
       'grep',
+      '--color=always', // segna ogni corrispondenza: il pannello non riesegue la regex
       '-z',
       '-n',
-      '--column',
       '-I', // niente file binari
       '--untracked', // anche i file nuovi non ignorati, come l'albero Files
       `--max-count=${MAX_HITS_PER_FILE}`,
@@ -1110,9 +1145,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       } else return { hits: [], truncated: false, error: gitErrorLine(err.stderr || err.message || '') };
     }
     const all = parseGrep(out);
+    const hits = all.slice(0, MAX_HITS);
+    // Files that reached the per-file limit: git stopped there, so their count is not complete.
+    const perFile = new Map<string, number>();
+    for (const h of all) perFile.set(h.path, (perFile.get(h.path) ?? 0) + 1);
+    const cappedFiles = [...perFile].filter(([, n]) => n >= MAX_HITS_PER_FILE).map(([p]) => p);
     return {
-      hits: all.slice(0, MAX_HITS),
+      hits,
       truncated: truncated || all.length > MAX_HITS,
+      cappedFiles,
+      perFileLimit: MAX_HITS_PER_FILE,
     };
   });
 

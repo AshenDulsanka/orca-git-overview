@@ -119,6 +119,8 @@ const S = {
     key: string;
     hits: SearchHit[];
     truncated: boolean;
+    capped: Set<string>;
+    perFileLimit: number;
     error: string;
     loading: boolean;
     sel: string | null;
@@ -439,6 +441,8 @@ async function runSearch(path: string, force = false): Promise<void> {
     key,
     hits: prev?.hits ?? [],
     truncated: prev?.truncated ?? false,
+    capped: prev?.capped ?? new Set(),
+    perFileLimit: prev?.perFileLimit ?? 0,
     error: '',
     loading: true,
     sel: prev?.sel ?? null,
@@ -447,7 +451,15 @@ async function runSearch(path: string, force = false): Promise<void> {
   try {
     const r = await req('repo.search', { path, query, ...S.searchOpts }, 30_000);
     if (seq !== searchSeq || !S.search) return;
-    S.search = { ...S.search, hits: r.hits, truncated: r.truncated, error: r.error ?? '', loading: false };
+    S.search = {
+      ...S.search,
+      hits: r.hits,
+      truncated: r.truncated,
+      capped: new Set(r.cappedFiles ?? []),
+      perFileLimit: r.perFileLimit ?? 0,
+      error: r.error ?? '',
+      loading: false,
+    };
   } catch (e) {
     if (seq !== searchSeq || !S.search) return;
     S.search = { ...S.search, error: msg(e), loading: false };
@@ -1801,24 +1813,20 @@ function viewFiles(repo: RepoStatus): HTMLElement {
   return root;
 }
 
-/** Length of the match at `at`: the query itself, or what the regex matches there (JS regex, close to git's). */
-function matchLen(text: string, at: number): number {
-  const q = S.searchQuery;
-  if (!S.searchOpts.regex) return Math.max(0, Math.min(q.length, text.length - at));
-  try {
-    const re = new RegExp(q, S.searchOpts.matchCase ? 'y' : 'iy');
-    re.lastIndex = at;
-    return re.exec(text)?.[0].length ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
 function hitRow(repo: RepoStatus, hit: SearchHit): HTMLElement {
+  // Leading spaces dropped from the view; spans (from git) shift with them.
   const lead = hit.text.length - hit.text.trimStart().length;
-  const shown = hit.text.trimStart();
-  const at = Math.max(0, hit.at - lead);
-  const len = matchLen(hit.text, hit.at);
+  const shown = hit.text.slice(lead);
+  const parts: Child[] = [hit.cut || lead > 40 ? '… ' : ''];
+  let k = 0;
+  for (const [a0, b0] of hit.spans) {
+    const a = Math.max(k, a0 - lead);
+    const b = Math.min(shown.length, b0 - lead);
+    if (b <= a) continue;
+    parts.push(shown.slice(k, a), h('mark', {}, shown.slice(a, b)));
+    k = b;
+  }
+  parts.push(shown.slice(k));
   const id = `${hit.path}:${hit.line}`;
   return h(
     'div',
@@ -1828,13 +1836,7 @@ function hitRow(repo: RepoStatus, hit: SearchHit): HTMLElement {
       onclick: () => void openHit(repo, hit),
     },
     h('span', { class: 'hit-ln' }, String(hit.line)),
-    h(
-      'span',
-      { class: 'hit-text' },
-      (hit.cut || lead > 40 ? '… ' : '') + shown.slice(0, at),
-      len > 0 && h('mark', {}, shown.slice(at, at + len)),
-      shown.slice(at + len),
-    ),
+    h('span', { class: 'hit-text' }, ...parts),
   );
 }
 
@@ -1917,6 +1919,8 @@ function viewSearch(repo: RepoStatus): HTMLElement {
     ),
   );
   if (R.truncated) root.append(h('div', { class: 'muted' }, t('searchTruncated', { n: R.hits.length })));
+  if (R.capped.size)
+    root.append(h('div', { class: 'muted' }, t('searchCapped', { n: R.capped.size, max: R.perFileLimit })));
   const rows = h('div', { class: 'rows' });
   for (const [path, hits] of byFile) {
     const key = `s:${repo.path}:${path}`;
@@ -1931,7 +1935,11 @@ function viewSearch(repo: RepoStatus): HTMLElement {
         fileIcon(path),
         h('span', { class: 'rname' }, path.slice(i + 1)),
         i >= 0 && h('span', { class: 'rdir' }, path.slice(0, i)),
-        h('span', { class: 'cnt' }, String(hits.length)),
+        h(
+          'span',
+          { class: 'cnt', title: R.capped.has(path) ? t('searchCappedFile', { max: R.perFileLimit }) : '' },
+          R.capped.has(path) ? `${hits.length}+` : String(hits.length),
+        ),
       ),
       h('div', { class: 'tree-body' }, ...hits.map((hit) => hitRow(repo, hit))),
     );
