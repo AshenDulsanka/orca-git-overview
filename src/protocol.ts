@@ -153,5 +153,14 @@ declare module 'orca' {
       output: { diff: string; truncated: boolean };
     };
     'repo.open': { input: { path: string }; output: { opened: boolean } };
+    /** The installed icon theme (Material when present), dark and light variants; null when none. */
+    'icons.theme': {
+      output: {
+        dark: import('../shared/icons').IconTheme | null;
+        light: import('../shared/icons').IconTheme | null;
+      };
+    };
+    /** Icon images as `data:image/svg+xml` URLs, keyed by icon id. Unknown ids are left out. */
+    'icons.get': { input: { ids: string[] }; output: { icons: Record<string, string> } };
   }
 }
