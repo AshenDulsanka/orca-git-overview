@@ -14,10 +14,10 @@
       "caption": "All the repos of a folder at once: pending changes, ahead/behind, branch, and the history of the one you pick"
     }
   ],
-  "version": "0.1.10",
+  "version": "0.7.0",
   "license": "MIT",
   "description": "For a folder of independent git repos, each with its own .git and no shared parent. See which have pending changes, are behind their remote or sit on a different branch, and fetch them all in one click. Orca's native Source Control covers attached worktrees; this covers plain sub-repos.",
-  "repository": "https://github.com/gino8080/orca-git-overview",
+  "repository": "https://github.com/AshenDulsanka/orca-git-overview",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -37,7 +37,7 @@
       {
         "key": "rootDir",
         "title": "Container folder",
-        "description": "Absolute path of a folder whose direct children are git repositories. Used only when the active workspace does not contain repositories.",
+        "description": "Absolute path of a folder that holds git repositories (searched three levels deep). Used only when the active workspace does not contain repositories.",
         "type": "string",
         "default": ""
       },

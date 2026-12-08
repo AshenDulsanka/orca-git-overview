@@ -16,6 +16,8 @@ export interface RepoStatus {
   lastCommitAt: number | null;
   lastCommitSubject: string;
   error?: string;
+  /** Panel only: shown before its status has loaded. */
+  pending?: boolean;
 }
 
 /** Esito del fetch di un repo: `error` assente = riuscito. */
@@ -25,7 +27,13 @@ export interface FetchResult {
 }
 
 /** Motivo per cui un'apertura nel workspace non è riuscita (il pannello lo traduce). */
-export type OpenFailure = 'no-workspace' | 'git-not-dir' | 'preview-dir-unsafe';
+export type OpenFailure =
+  | 'no-workspace'
+  | 'git-not-dir'
+  | 'preview-dir-unsafe'
+  | 'not-file'
+  | 'too-large'
+  | 'not-ignored';
 
 export type FileGroup = 'staged' | 'unstaged' | 'untracked' | 'conflict';
 
@@ -37,6 +45,8 @@ export interface FileEntry {
   code: string;
   added: number | null;
   deleted: number | null;
+  /** Hidden by .gitignore (Files tab): shown greyed. */
+  ignored?: boolean;
 }
 
 export interface ChangedFile extends FileEntry {
@@ -52,6 +62,16 @@ export interface Branch {
   /** Esempio: `[ahead 1, behind 2]`. */
   track: string;
   at: number | null;
+}
+
+/** One matching line of a repo search. `spans` = the matches in `text`, as [start, end). */
+export interface SearchHit {
+  path: string;
+  line: number;
+  text: string;
+  spans: [number, number][];
+  /** Characters cut from the start of a long line. */
+  cut?: number;
 }
 
 export interface Commit {
@@ -80,6 +100,8 @@ export interface GraphCommit extends Commit {
 
 declare module 'orca' {
   interface PluginRequests {
+    /** The scanned folder and its repo names only (no git): answers in milliseconds. */
+    'repos.names': { output: { root: string; source: string; repos: { name: string; path: string }[] } };
     'repos.list': {
       output: { root: string; source: string; repos: RepoStatus[]; tookMs: number };
     };
@@ -87,9 +109,52 @@ declare module 'orca' {
       input: { path: string };
       output: { files: ChangedFile[]; total: number };
     };
+    /**
+     * Opens a repo file in the central editor. A repo outside the active workspace opens as a
+     * copy under `.orca-overview/files/<repo>/` of the active workspace, so the user stays there.
+     */
     'file.open': {
-      input: { repoPath: string; file: string };
-      output: { opened: boolean };
+      input: { repoPath: string; file: string; line?: number };
+      output: { opened: boolean; reason?: OpenFailure };
+    };
+    /** Saved copies that could not be written to their repo file (it changed there meanwhile). */
+    'file.saveState': {
+      input: Record<string, never>;
+      output: { conflicts: { repo: string; file: string; yours: string }[] };
+    };
+    'file.dismissConflicts': {
+      input: Record<string, never>;
+      output: { ok: boolean };
+    };
+    /**
+     * `git grep` in the repo: tracked and new non-ignored files, text only. Case-insensitive unless
+     * `matchCase`; `regex` = extended regex, else a fixed string; `word` = whole words only.
+     */
+    'repo.search': {
+      input: { path: string; query: string; matchCase: boolean; regex: boolean; word: boolean };
+      output: {
+        hits: SearchHit[];
+        /** More results than shown overall. */
+        truncated: boolean;
+        /** Files where git stopped at `perFileLimit` matching lines. */
+        cappedFiles?: string[];
+        perFileLimit?: number;
+        error?: string;
+      };
+    };
+    /** Every tracked file plus new files that are not ignored (`git ls-files`), sorted. */
+    'repo.tree': {
+      input: { path: string };
+      /** ignoredFiles/ignoredDirs: what .gitignore hides; a folder's files come from repo.ignoredDir. */
+      output: { files: string[]; total: number; ignoredFiles: string[]; ignoredDirs: string[] };
+    };
+    'repo.ignoredDir': {
+      input: { path: string; dirs: string[] };
+      /**
+       * files per folder listed; truncated: listed only in part (shared cap); skipped: not listed,
+       * cap used up (ask again); failed: gone or no longer ignored.
+       */
+      output: { files: Record<string, string[]>; truncated: string[]; skipped: string[]; failed: string[] };
     };
     /** Scrive su .git (refs remoti): solo su azione esplicita dell'utente. Un repo per richiesta. */
     'repo.fetch': {
@@ -138,5 +203,23 @@ declare module 'orca' {
       output: { diff: string; truncated: boolean };
     };
     'repo.open': { input: { path: string }; output: { opened: boolean } };
+    /**
+     * Long poll: answers when the repo's files change (`changed`), or after about 25 s. Pass the
+     * `version` of the last answer; none (first call) answers at once with the current one.
+     * `watching` false: this machine cannot watch the folder, so the panel polls on a timer.
+     */
+    'repo.wait': {
+      input: { path: string; version?: number; gen?: string };
+      output: { version: number; gen: string; changed: boolean; watching: boolean };
+    };
+    /** The installed icon theme (Material when present), dark and light variants; null when none. */
+    'icons.theme': {
+      output: {
+        dark: import('../shared/icons').IconTheme | null;
+        light: import('../shared/icons').IconTheme | null;
+      };
+    };
+    /** Icon images as `data:image/svg+xml` URLs, keyed by icon id. Unknown ids are left out. */
+    'icons.get': { input: { ids: string[] }; output: { icons: Record<string, string> } };
   }
 }
