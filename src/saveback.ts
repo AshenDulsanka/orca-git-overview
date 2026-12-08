@@ -26,9 +26,10 @@ export interface SaveConflict {
   /**
    * `changed`: the repo file changed or is gone; `failed`: writing it failed (read-only, locked);
    * `stale`: the repo file changed since the copy was made, and the copy holds no edit of yours;
-   * `kept`: Refresh copy replaced the copy and kept what it held at `yours`.
+   * `kept`: Refresh copy replaced the copy and kept what it held at `yours`;
+   * `unrefreshed`: Refresh copy moved the old copy to `yours` but could not make the new one.
    */
-  reason: 'changed' | 'failed' | 'stale' | 'kept';
+  reason: 'changed' | 'failed' | 'stale' | 'kept' | 'unrefreshed';
 }
 
 interface Link {
@@ -121,12 +122,12 @@ export function createSaveBack(opts: SaveBackOptions) {
     try {
       const j = raw ? JSON.parse(raw.toString('utf8')) : null;
       const entries = Object.entries((j?.links ?? {}) as Record<string, Link>);
-      const names = new Set(entries.map(([k]) => k));
       for (const [k, v] of entries) {
         if (typeof v?.repo !== 'string' || typeof v.file !== 'string' || typeof v.base !== 'string') continue;
         // Version 1 (0.7.0) wrote a conflict on `x` to `x.yours` next to the copies, which could land
-        // on the copy of a real `x.yours`: such a copy is not trusted to sync until opened again.
-        if ((j?.version ?? 1) < 2 && k.endsWith('.yours') && names.has(k.slice(0, -'.yours'.length))) continue;
+        // on the copy of a real `x.yours` (any letter case, on Windows and macOS). Such a copy is not
+        // trusted to sync: reopening it links it again only if it matches the repo file.
+        if ((j?.version ?? 1) < 2 && k.toLowerCase().endsWith('.yours')) continue;
         d.links.set(k, { repo: v.repo, file: v.file, base: v.base });
       }
     } catch {
@@ -265,7 +266,7 @@ export function createSaveBack(opts: SaveBackOptions) {
     }
     if (!ok) {
       // No new copy could be made: say where the old one is (it may be the only copy of an edit).
-      if (backup) conflicts.set(copy, { repo, file, copy, yours: backup, reason: 'kept' });
+      if (backup) conflicts.set(copy, { repo, file, copy, yours: backup, reason: 'unrefreshed' });
       return false;
     }
     dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });

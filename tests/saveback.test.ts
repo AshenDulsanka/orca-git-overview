@@ -427,11 +427,12 @@ test('saveback: a write through a handle opened before Refresh copy survives in 
   }
 });
 
-test('saveback: an old manifest never syncs the copy of x.yours when x is also tracked', async () => {
+test('saveback: an old manifest never syncs a copy named like a 0.7.0 backup, in any letter case', async () => {
+  for (const real of ['README.md.yours', 'README.md.YOURS']) {
   const s = setup();
   try {
-    writeFileSync(join(s.repo, 'README.md.yours'), 'real file\n');
-    const yoursCopy = join(s.copies, 'repo', 'README.md.yours');
+    writeFileSync(join(s.repo, real), 'real file\n');
+    const yoursCopy = join(s.copies, 'repo', real);
     // What 0.7.0 left behind: a conflict backup for README.md written over the copy of README.md.yours.
     writeFileSync(yoursCopy, 'backup of README.md\n');
     const base = (await import('node:crypto')).createHash('sha256').update('real file\n').digest('hex');
@@ -441,7 +442,7 @@ test('saveback: an old manifest never syncs the copy of x.yours when x is also t
         version: 1,
         links: {
           'repo/README.md': { repo: s.repo, file: 'README.md', base },
-          'repo/README.md.yours': { repo: s.repo, file: 'README.md.yours', base },
+          [`repo/${real}`]: { repo: s.repo, file: real, base },
         },
       }),
     );
@@ -449,10 +450,11 @@ test('saveback: an old manifest never syncs the copy of x.yours when x is also t
     await sb.load(s.copies);
     assert.equal(await sb.sync(yoursCopy), 'untracked');
     // Reopening it does not save the backup bytes into the repo either.
-    assert.equal(await sb.track(s.copies, yoursCopy, s.repo, 'README.md.yours', async () => readFileSync(join(s.repo, 'README.md.yours'))), false);
-    assert.equal(readFileSync(join(s.repo, 'README.md.yours'), 'utf8'), 'real file\n');
+    assert.equal(await sb.track(s.copies, yoursCopy, s.repo, real, async () => readFileSync(join(s.repo, real))), false);
+    assert.equal(readFileSync(join(s.repo, real), 'utf8'), 'real file\n');
   } finally {
     s.done();
+  }
   }
 });
 
@@ -471,7 +473,7 @@ test('saveback: a refresh that cannot make the new copy says where the old one i
     await sb.sync(s.copy);
     assert.equal(await sb.refresh(s.copy, s.repo, 'README.md', read), false);
     const c = sb.conflicts()[0];
-    assert.equal(c.reason, 'kept');
+    assert.equal(c.reason, 'unrefreshed');
     assert.equal(readFileSync(c.yours, 'utf8'), 'mine\n');
   } finally {
     s.done();
