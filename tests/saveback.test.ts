@@ -68,7 +68,8 @@ test('saveback: a repo file changed elsewhere is never overwritten; refresh keep
     assert.equal(await s.refresh(), true);
     assert.equal(s.copyText(), 'theirs\n');
     assert.equal(readFileSync(s.kept, 'utf8'), 'mine\n');
-    assert.deepEqual(s.sb.conflicts(), []);
+    assert.equal(s.sb.conflicts()[0].reason, 'kept');
+    assert.equal(s.sb.conflicts()[0].yours, s.kept);
   } finally {
     s.done();
   }
@@ -304,14 +305,14 @@ test('saveback: a save that lands during Refresh copy is what gets kept', async 
   }
 });
 
-test('saveback: Refresh copy of an untouched stale copy keeps nothing', async () => {
+test('saveback: Refresh copy of an untouched stale copy loads the repo version', async () => {
   const s = setup();
   try {
     await s.open();
     writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
     assert.equal(await s.refresh(), true);
     assert.equal(s.copyText(), 'theirs\n');
-    assert.equal(existsSync(s.kept), false);
+    assert.equal(existsSync(s.kept), true);
   } finally {
     s.done();
   }
@@ -323,6 +324,38 @@ test('saveback: a first open that cannot create the copy fails loudly, not as st
     const missing = join(s.copies, 'no-such-folder', 'README.md');
     await assert.rejects(s.sb.track(s.copies, missing, s.repo, 'README.md', async () => Buffer.from('x')));
     assert.deepEqual(s.sb.conflicts(), []);
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: Refresh copy never deletes the displaced copy, so a write through an open handle survives', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
+    assert.equal(await s.refresh(), true);
+    // Untouched stale copy: kept quietly (no warning), never deleted.
+    assert.equal(readFileSync(s.kept, 'utf8'), 'old\n');
+    assert.deepEqual(s.sb.conflicts(), []);
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: when kept/<path> is taken, Refresh copy reports where the backup really is', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    mkdirSync(s.kept, { recursive: true }); // a folder sits where the backup would go
+    writeFileSync(s.copy, 'mine\n');
+    writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
+    await s.sb.sync(s.copy); // conflict; kept/ path is a folder so the copy holds it
+    assert.equal(await s.refresh(), true);
+    const c = s.sb.conflicts()[0];
+    assert.equal(c.reason, 'kept');
+    assert.match(c.yours, /\.displaced\./);
+    assert.equal(readFileSync(c.yours, 'utf8'), 'mine\n');
   } finally {
     s.done();
   }

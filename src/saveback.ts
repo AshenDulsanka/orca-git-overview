@@ -25,9 +25,10 @@ export interface SaveConflict {
   yours: string;
   /**
    * `changed`: the repo file changed or is gone; `failed`: writing it failed (read-only, locked);
-   * `stale`: the repo file changed since the copy was made, and the copy holds no edit of yours.
+   * `stale`: the repo file changed since the copy was made, and the copy holds no edit of yours;
+   * `kept`: Refresh copy replaced the copy and kept what it held at `yours`.
    */
-  reason: 'changed' | 'failed' | 'stale';
+  reason: 'changed' | 'failed' | 'stale' | 'kept';
 }
 
 interface Link {
@@ -228,21 +229,25 @@ export function createSaveBack(opts: SaveBackOptions) {
     } catch {
       ok = false; // the editor made a new copy meanwhile: leave it
     }
+    // The displaced copy is never deleted: an editor may still be writing to it through an open handle.
+    let keptAt: string | null = null;
     if (displaced) {
-      const old = await readFile(displaced);
-      const h = sha(old);
-      // Nothing to keep when it held the last synced version or already the repo version.
-      if (h === sha(theirs) || (link && h === link.base)) await rm(displaced, { force: true });
-      else {
-        const kept = join(dirname(displaced), at.rel.split('/').pop()!);
-        const there = await lstat(kept).catch(() => null);
-        // Not a plain file there: leave the displaced copy under its own name, still kept.
-        if (!there || there.isFile()) await rename(displaced, kept);
+      const h = sha(await readFile(displaced));
+      const edited = h !== sha(theirs) && !(link && h === link.base);
+      keptAt = displaced;
+      const named = join(dirname(displaced), at.rel.split('/').pop()!);
+      const there = await lstat(named).catch(() => null);
+      // A rename keeps the same file, so a write through an open handle still lands in it.
+      if (!there || there.isFile()) {
+        await rename(displaced, named);
+        keptAt = named;
       }
+      if (!edited && keptAt === named) keptAt = null; // held nothing new: no need to say
     }
     if (!ok) return false;
     dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });
     conflicts.delete(copy);
+    if (keptAt) conflicts.set(copy, { repo, file, copy, yours: keptAt, reason: 'kept' });
     await saveManifest(at.dir);
     return true;
   }
