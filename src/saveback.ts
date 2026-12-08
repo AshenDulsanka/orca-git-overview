@@ -120,10 +120,11 @@ export function createSaveBack(opts: SaveBackOptions) {
   }
 
   /**
-   * Called before the copy is (re)written from the repo. An edit still waiting in the copy is saved
-   * (or kept) first, then `read` gets what the repo holds now. Returns that content for the caller to
-   * write to the copy, or null when the waiting edit could be kept nowhere else: the caller must then
-   * open the copy as it is, not overwrite it.
+   * Opens a copy fresh from the repo: an edit still waiting in the copy is saved (or kept) first,
+   * then `read` gets what the repo holds now and the copy is replaced with it. The copy is left as it
+   * is, and false returned, when replacing it could lose an edit: one that could be kept nowhere
+   * else, a copy that cannot be read (too large), or a new save that arrived meanwhile.
+   * Warnings stay until dismissed, so a backup made here is still reported.
    */
   async function track(
     dir: string,
@@ -131,28 +132,41 @@ export function createSaveBack(opts: SaveBackOptions) {
     repo: string,
     file: string,
     read: () => Promise<Buffer>,
-  ): Promise<Buffer | null> {
+  ): Promise<boolean> {
     const rel = relOf(dir, copy);
     if (!rel) throw new Error('copy outside its folder');
     await load(dir);
     const links = dirs.get(dir)!.links;
     const old = links.get(rel);
-    if (old) {
-      clearTimeout(timers.get(copy));
-      timers.delete(copy);
-      await sync(copy);
-      const mine = await readSmall(copy);
+    const stuck = (): false => {
       const kept = conflicts.get(copy);
-      if (mine && sha(mine) !== old.base && !(kept && kept.yours !== copy)) {
-        conflicts.set(copy, { repo: old.repo, file: old.file, yours: copy, reason: kept?.reason ?? 'failed' });
-        return null;
+      conflicts.set(copy, { repo: old?.repo ?? repo, file: old?.file ?? file, yours: copy, reason: kept?.reason ?? 'failed' });
+      return false;
+    };
+    let before: string | null = null;
+    if (await lstat(copy).catch(() => null)) {
+      if (old) {
+        clearTimeout(timers.get(copy));
+        timers.delete(copy);
+        await sync(copy);
       }
+      const mine = await readSmall(copy);
+      if (!mine) return stuck();
+      before = sha(mine);
+      const kept = conflicts.get(copy);
+      const safe = !old || before === old.base || (kept !== undefined && kept.yours !== copy);
+      if (!safe) return stuck();
     }
     const content = await read();
     links.set(rel, { repo, file, base: sha(content) });
-    conflicts.delete(copy);
     await saveManifest(dir);
-    return content;
+    // A save that landed while the repo was read: keep it; the watcher syncs it against the new base.
+    if (before !== null) {
+      const now = await readSmall(copy);
+      if (!now || sha(now) !== before) return false;
+    }
+    await writeAtomic(copy, content);
+    return true;
   }
 
   /** One sync at a time per copy: the watcher and a reopen never race. */

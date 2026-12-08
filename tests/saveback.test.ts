@@ -15,12 +15,8 @@ function setup(name = 'README.md', watch = false) {
   const copy = join(copies, 'repo', name);
   const kept = join(root, 'ws', '.orca-overview', 'kept', 'repo', name);
   const sb = createSaveBack({ verify: async () => undefined, watch });
-  /** What the worker does on open: track, then write the copy unless told not to. */
-  const open = async () => {
-    const content = await sb.track(copies, copy, repo, name, async () => readFileSync(join(repo, name)));
-    if (content) writeFileSync(copy, content);
-    return content;
-  };
+  /** What the worker does on open: refresh the copy from the repo (unless that could lose an edit). */
+  const open = (read = async () => readFileSync(join(repo, name))) => sb.track(copies, copy, repo, name, read);
   const repoText = () => readFileSync(join(repo, name), 'utf8');
   return { root, repo, copies, copy, kept, sb, open, repoText, done: () => rmSync(root, { recursive: true, force: true }) };
 }
@@ -33,7 +29,8 @@ const waitFor = async (ok: () => boolean) => {
 test('saveback: saving the copy writes it to the repo file', async () => {
   const s = setup();
   try {
-    await s.open();
+    assert.equal(await s.open(), true);
+    assert.equal(readFileSync(s.copy, 'utf8'), 'old\n');
     assert.equal(await s.sb.sync(s.copy), 'same');
     writeFileSync(s.copy, 'new\n');
     assert.equal(await s.sb.sync(s.copy), 'saved');
@@ -58,11 +55,11 @@ test('saveback: a repo file changed elsewhere is never overwritten; the edit is 
     assert.equal(s.repoText(), 'theirs\n');
     assert.equal(readFileSync(s.kept, 'utf8'), 'mine\n');
     assert.equal(s.sb.conflicts()[0].reason, 'changed');
-    // Opening it again from the panel starts over from the repo version; the kept edit stays.
-    await s.open();
-    assert.deepEqual(s.sb.conflicts(), []);
+    // Opening it again starts over from the repo version; the kept edit and its warning stay.
+    assert.equal(await s.open(), true);
     assert.equal(readFileSync(s.copy, 'utf8'), 'theirs\n');
     assert.equal(readFileSync(s.kept, 'utf8'), 'mine\n');
+    assert.equal(s.sb.conflicts()[0].yours, s.kept);
   } finally {
     s.done();
   }
@@ -113,16 +110,15 @@ test('saveback: a failed repo write keeps the edit and says so; reopening does n
 
 test('saveback: the watcher saves repo files ending in .tmp or .yours like any other', async () => {
   for (const name of ['notes.yours', 'cache.tmp', 'README.md']) {
-    const s = setup(name);
-    const sb = createSaveBack({ verify: async () => undefined, watch: true });
+    const s = setup(name, true);
     try {
-      await sb.track(s.copies, s.copy, s.repo, name, async () => readFileSync(join(s.repo, name)));
+      await s.open();
       writeFileSync(s.copy, 'watched\n');
       await waitFor(() => s.repoText() === 'watched\n');
       assert.equal(s.repoText(), 'watched\n', name);
-      assert.deepEqual(sb.conflicts(), []);
+      assert.deepEqual(s.sb.conflicts(), []);
     } finally {
-      sb.close();
+      s.sb.close();
       s.done();
     }
   }
@@ -159,7 +155,7 @@ test('saveback: reopening right after a save writes the save first, never discar
   }
 });
 
-test('saveback: reopening right after a save to a read-only file keeps the edit in kept/', async () => {
+test('saveback: reopening right after a save to a read-only file keeps the edit and its warning', async () => {
   const s = setup('README.md', true);
   const target = join(s.repo, 'README.md');
   try {
@@ -169,6 +165,9 @@ test('saveback: reopening right after a save to a read-only file keeps the edit 
     await s.open();
     assert.equal(readFileSync(s.kept, 'utf8'), 'mine\n');
     assert.equal(s.repoText(), 'old\n');
+    const c = s.sb.conflicts()[0];
+    assert.equal(c.reason, 'failed');
+    assert.equal(c.yours, s.kept);
   } finally {
     chmodSync(target, 0o644);
     s.sb.close();
@@ -189,7 +188,7 @@ test('saveback: when the edit cannot be kept anywhere, reopening leaves the copy
     const c = s.sb.conflicts()[0];
     assert.equal(c.yours, s.copy);
     assert.equal(c.reason, 'failed');
-    assert.equal(await s.open(), null);
+    assert.equal(await s.open(), false);
     assert.equal(readFileSync(s.copy, 'utf8'), 'only here\n');
     assert.equal(s.sb.conflicts()[0].yours, s.copy);
   } finally {
@@ -209,6 +208,37 @@ test('saveback: a linked kept/ folder is never followed', async () => {
     writeFileSync(s.copy, 'mine\n');
     assert.equal(await s.sb.sync(s.copy), 'conflict');
     assert.equal(existsSync(join(outside, 'repo', 'README.md')), false);
+    assert.equal(s.sb.conflicts()[0].yours, s.copy);
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a save that lands while reopening is kept, not replaced', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    const replaced = await s.open(async () => {
+      writeFileSync(s.copy, 'second save\n'); // the editor saves while the repo is read
+      return readFileSync(join(s.repo, 'README.md'));
+    });
+    assert.equal(replaced, false);
+    assert.equal(readFileSync(s.copy, 'utf8'), 'second save\n');
+    assert.equal(await s.sb.sync(s.copy), 'saved');
+    assert.equal(s.repoText(), 'second save\n');
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a copy too large to read is never replaced', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    const big = Buffer.alloc((5 << 20) + 1, 97);
+    writeFileSync(s.copy, big);
+    assert.equal(await s.open(), false);
+    assert.equal(readFileSync(s.copy).length, big.length);
     assert.equal(s.sb.conflicts()[0].yours, s.copy);
   } finally {
     s.done();
