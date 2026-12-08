@@ -1321,6 +1321,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     saveBack.dismiss();
     return { ok: true };
   });
+  orca.panels.handle('file.refreshCopy', async ({ copy }) => {
+    // Only a copy the panel was warned about: its repo and file come from save-back, not the panel.
+    const c = saveBack.conflicts().find((x) => x.copy === copy);
+    if (!c) return { ok: false };
+    await assertRepo(c.repo);
+    assertRel(c.file);
+    await assertInside(c.repo, c.file);
+    const src = join(c.repo, c.file);
+    const st = await stat(src).catch(() => null);
+    if (!st?.isFile() || st.size > MAX_VIEW_BYTES) return { ok: false };
+    return { ok: await saveBack.refresh(c.copy, c.repo, c.file, () => readFile(src)) };
+  });
 
   orca.panels.handle('repo.search', async ({ path, query, matchCase, regex, word }) => {
     await assertRepo(path);

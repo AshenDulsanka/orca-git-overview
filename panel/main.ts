@@ -95,7 +95,7 @@ const S = {
   repoFilter: '',
   tab: 'files' as Tab,
   /** Saved copies of outside files that could not be written to their repo (changed there meanwhile). */
-  saveConflicts: [] as { repo: string; file: string; yours: string; reason: 'changed' | 'failed' }[],
+  saveConflicts: [] as { repo: string; file: string; copy: string; yours: string; reason: 'changed' | 'failed' | 'stale' }[],
   selected: null as string | null,
   files: [] as ChangedFile[],
   filesTotal: 0,
@@ -1339,7 +1339,28 @@ function notes(): Child[] {
             render();
           },
         },
-        t(c.reason === 'failed' ? 'saveFailed' : 'saveConflict', { file: `${c.repo.split(/[\\/]/).pop()}/${c.file}`, yours: c.yours }),
+        t(c.reason === 'failed' ? 'saveFailed' : c.reason === 'stale' ? 'saveStale' : 'saveConflict', {
+          file: `${c.repo.split(/[\\/]/).pop()}/${c.file}`,
+          yours: c.yours,
+        }),
+        ' ',
+        h(
+          'button',
+          {
+            class: 'btn',
+            title: t('tipRefreshCopy'),
+            onclick: (e: Event) => {
+              e.stopPropagation();
+              void req('file.refreshCopy', { copy: c.copy })
+                .then((r) => {
+                  if (!r.ok) S.note = t('refreshCopyFailed');
+                  render();
+                })
+                .catch(() => undefined);
+            },
+          },
+          t('refreshCopy'),
+        ),
       ),
     ),
     S.note &&

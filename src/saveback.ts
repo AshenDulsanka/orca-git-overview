@@ -3,6 +3,8 @@
 // is saved, its content is written to the real repo file, unless that file changed elsewhere since
 // the copy was made, or the write fails: then the edit is kept under `.orca-overview/kept/` (outside
 // the watched copies folder, so it never collides with a copy) and the panel shows a warning.
+// An existing copy is never replaced on its own (the editor may be saving it at that moment): when the
+// repo moved on, the panel offers "Refresh copy", which keeps the old copy under `kept/` first.
 import { createHash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -17,10 +19,15 @@ const MAX_BYTES = 5 << 20;
 export interface SaveConflict {
   repo: string;
   file: string;
+  /** The copy this warning is about. */
+  copy: string;
   /** Where the edit that could not be saved was kept. */
   yours: string;
-  /** `changed`: the repo file changed or is gone; `failed`: writing it failed (read-only, locked). */
-  reason: 'changed' | 'failed';
+  /**
+   * `changed`: the repo file changed or is gone; `failed`: writing it failed (read-only, locked);
+   * `stale`: the repo file changed since the copy was made, and the copy holds no edit of yours.
+   */
+  reason: 'changed' | 'failed' | 'stale';
 }
 
 interface Link {
@@ -119,12 +126,19 @@ export function createSaveBack(opts: SaveBackOptions) {
     startWatch(dir, d);
   }
 
+  const findDir = (copy: string): { dir: string; rel: string } | null => {
+    for (const dir of dirs.keys()) {
+      const rel = relOf(dir, copy);
+      if (rel) return { dir, rel };
+    }
+    return null;
+  };
+
   /**
-   * Opens a copy fresh from the repo: an edit still waiting in the copy is saved (or kept) first,
-   * then `read` gets what the repo holds now and the copy is replaced with it. The copy is left as it
-   * is, and false returned, when replacing it could lose an edit: one that could be kept nowhere
-   * else, a copy that cannot be read (too large), or a new save that arrived meanwhile.
-   * Warnings stay until dismissed, so a backup made here is still reported.
+   * Before a copy is opened. No copy yet: it is created from `read` (never over one the editor
+   * made meanwhile). A copy already there is never replaced: an edit still waiting in it is saved
+   * first, and if the repo moved on since, a warning offers `refresh`. Returns true when the copy
+   * now matches the repo.
    */
   async function track(
     dir: string,
@@ -137,36 +151,83 @@ export function createSaveBack(opts: SaveBackOptions) {
     if (!rel) throw new Error('copy outside its folder');
     await load(dir);
     const links = dirs.get(dir)!.links;
-    const old = links.get(rel);
-    const stuck = (): false => {
-      const kept = conflicts.get(copy);
-      conflicts.set(copy, { repo: old?.repo ?? repo, file: old?.file ?? file, yours: copy, reason: kept?.reason ?? 'failed' });
+    const warn = (reason: SaveConflict['reason']): false => {
+      const had = conflicts.get(copy);
+      // A warning about an edit (kept or stuck) stays as it is: it says more than "stale".
+      if (!had || reason !== 'stale') conflicts.set(copy, { repo, file, copy, yours: had?.yours ?? copy, reason: had?.reason ?? reason });
       return false;
     };
-    let before: string | null = null;
-    if (await lstat(copy).catch(() => null)) {
-      if (old) {
-        clearTimeout(timers.get(copy));
-        timers.delete(copy);
-        await sync(copy);
+    if (!(await lstat(copy).catch(() => null))) {
+      const content = await read();
+      try {
+        await writeFile(copy, content, { flag: 'wx' });
+      } catch {
+        return warn('stale'); // the editor created it meanwhile: leave it, never overwrite
       }
-      const mine = await readSmall(copy);
-      if (!mine) return stuck();
-      before = sha(mine);
-      const kept = conflicts.get(copy);
-      const safe = !old || before === old.base || (kept !== undefined && kept.yours !== copy);
-      if (!safe) return stuck();
+      links.set(rel, { repo, file, base: sha(content) });
+      conflicts.delete(copy);
+      await saveManifest(dir);
+      return true;
     }
-    const content = await read();
-    links.set(rel, { repo, file, base: sha(content) });
-    await saveManifest(dir);
-    // A save that landed while the repo was read: keep it; the watcher syncs it against the new base.
-    if (before !== null) {
-      const now = await readSmall(copy);
-      if (!now || sha(now) !== before) return false;
+    const old = links.get(rel);
+    if (old) {
+      clearTimeout(timers.get(copy));
+      timers.delete(copy);
+      await sync(copy);
     }
-    await writeAtomic(copy, content);
+    const mine = await readSmall(copy);
+    if (!mine) return warn('failed');
+    const theirs = await read();
+    const mineHash = sha(mine);
+    if (mineHash === sha(theirs)) {
+      // Up to date. The base only moves when the copy matches the repo, never on a skipped refresh.
+      links.set(rel, { repo, file, base: mineHash });
+      if (conflicts.get(copy)?.reason === 'stale') conflicts.delete(copy);
+      await saveManifest(dir);
+      return true;
+    }
+    return warn(old && mineHash === old.base ? 'stale' : 'changed');
+  }
+
+  /**
+   * "Refresh copy": the user asked to replace the copy with the repo version. Whatever the copy holds
+   * that is not the last synced version is kept under `kept/` first; if that fails, nothing changes.
+   */
+  async function refresh(copy: string, repo: string, file: string, read: () => Promise<Buffer>): Promise<boolean> {
+    const at = findDir(copy);
+    if (!at) return false;
+    const link = dirs.get(at.dir)!.links.get(at.rel);
+    clearTimeout(timers.get(copy));
+    timers.delete(copy);
+    if (link) await sync(copy);
+    const st = await lstat(copy).catch(() => null);
+    if (st && !st.isFile()) return false;
+    const theirs = await read();
+    const mine = st ? await readFile(copy).catch(() => null) : null;
+    if (st && !mine) return false;
+    if (mine && sha(mine) !== sha(theirs) && !(link && sha(mine) === link.base)) {
+      try {
+        await keep(at.dir, at.rel, mine);
+      } catch {
+        return false;
+      }
+    }
+    await writeAtomic(copy, theirs);
+    dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });
+    conflicts.delete(copy);
+    await saveManifest(at.dir);
     return true;
+  }
+
+  /** Writes `data` to `kept/<rel>` next to the copies folder; throws if that is unsafe. */
+  async function keep(dir: string, rel: string, data: Buffer): Promise<string> {
+    const parts = rel.split('/');
+    const folder = await safeDirs(dirname(dir), [KEPT, ...parts.slice(0, -1)]);
+    const target = join(folder, parts[parts.length - 1]);
+    const old = await lstat(target).catch(() => null);
+    if (old && !old.isFile()) throw new Error('unsafe file');
+    await writeAtomic(target, data);
+    return target;
   }
 
   /** One sync at a time per copy: the watcher and a reopen never race. */
@@ -217,19 +278,13 @@ export function createSaveBack(opts: SaveBackOptions) {
     const mineHash = sha(mine);
     if (mineHash === link.base) return 'same';
     const keepYours = async (reason: SaveConflict['reason'] = 'changed'): Promise<SyncResult> => {
-      const parts = rel!.split('/');
-      let yours = copy; // if it cannot be kept elsewhere, the copy itself holds it (track won't overwrite)
+      let yours = copy; // if it cannot be kept elsewhere, the copy itself holds it (never replaced)
       try {
-        const folder = await safeDirs(dirname(dir!), [KEPT, ...parts.slice(0, -1)]);
-        const target = join(folder, parts[parts.length - 1]);
-        const old = await lstat(target).catch(() => null);
-        if (old && !old.isFile()) throw new Error('unsafe file');
-        await writeAtomic(target, mine);
-        yours = target;
+        yours = await keep(dir!, rel!, mine);
       } catch {
         reason = 'failed';
       }
-      conflicts.set(copy, { repo: link.repo, file: link.file, yours, reason });
+      conflicts.set(copy, { repo: link.repo, file: link.file, copy, yours, reason });
       return 'conflict';
     };
     // Gone from the repo, or no longer a plain file inside it: never written, the edit is kept.
@@ -264,6 +319,7 @@ export function createSaveBack(opts: SaveBackOptions) {
   return {
     load,
     track,
+    refresh,
     sync,
     conflicts: (): SaveConflict[] => [...conflicts.values()],
     dismiss(): void {
