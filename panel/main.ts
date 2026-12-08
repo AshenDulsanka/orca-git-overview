@@ -1343,6 +1343,7 @@ function notes(): Child[] {
           file: `${c.repo.split(/[\\/]/).pop()}/${c.file}`,
           yours: c.yours,
         }),
+        c.reason === 'stale' && c.yours !== c.copy && ` ${t('keptAt', { yours: c.yours })}`,
         ' ',
         c.reason !== 'kept' &&
         h(

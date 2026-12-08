@@ -354,8 +354,70 @@ test('saveback: when kept/<path> is taken, Refresh copy reports where the backup
     assert.equal(await s.refresh(), true);
     const c = s.sb.conflicts()[0];
     assert.equal(c.reason, 'kept');
-    assert.match(c.yours, /\.displaced\./);
+    assert.notEqual(c.yours, s.kept);
     assert.equal(readFileSync(c.yours, 'utf8'), 'mine\n');
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a second refresh never replaces the backup made by the first', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    writeFileSync(s.copy, 'unsynced edit\n');
+    writeFileSync(join(s.repo, 'README.md'), 'theirs 1\n');
+    await s.sb.sync(s.copy); // conflict: edit kept
+    assert.equal(await s.refresh(), true);
+    assert.equal(readFileSync(s.kept, 'utf8'), 'unsynced edit\n');
+    s.sb.dismiss();
+    writeFileSync(join(s.repo, 'README.md'), 'theirs 2\n');
+    assert.equal(await s.refresh(), true); // the copy is untouched now
+    assert.equal(s.copyText(), 'theirs 2\n');
+    assert.equal(readFileSync(s.kept, 'utf8'), 'unsynced edit\n');
+    assert.equal(readFileSync(s.kept + '.1', 'utf8'), 'theirs 1\n');
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a later stale state replaces a kept notice and still shows the backup', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    writeFileSync(s.copy, 'unsynced edit\n');
+    writeFileSync(join(s.repo, 'README.md'), 'theirs 1\n');
+    await s.sb.sync(s.copy);
+    await s.refresh();
+    assert.equal(s.sb.conflicts()[0].reason, 'kept');
+    writeFileSync(join(s.repo, 'README.md'), 'theirs 2\n');
+    assert.equal(await s.open(), false);
+    const c = s.sb.conflicts()[0];
+    assert.equal(c.reason, 'stale');
+    assert.equal(c.yours, s.kept);
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a write through a handle opened before Refresh copy survives in kept/', async () => {
+  const { openSync, writeSync, closeSync } = await import('node:fs');
+  const s = setup();
+  try {
+    await s.open();
+    writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
+    const fd = openSync(s.copy, 'r+');
+    try {
+      assert.equal(await s.refresh(), true);
+      writeSync(fd, 'LATE', 0);
+    } finally {
+      closeSync(fd);
+    }
+    assert.equal(s.copyText(), 'theirs\n');
+    assert.match(readFileSync(s.kept, 'utf8'), /^LATE/);
+  } catch (e) {
+    // Windows refuses to rename a file that is open: refresh then changes nothing, which is also safe.
+    if (process.platform !== 'win32') throw e;
   } finally {
     s.done();
   }

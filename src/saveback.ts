@@ -154,8 +154,10 @@ export function createSaveBack(opts: SaveBackOptions) {
     const links = dirs.get(dir)!.links;
     const warn = (reason: SaveConflict['reason']): false => {
       const had = conflicts.get(copy);
-      // A warning about an edit (kept or stuck) stays as it is: it says more than "stale".
-      if (!had || reason !== 'stale') conflicts.set(copy, { repo, file, copy, yours: had?.yours ?? copy, reason: had?.reason ?? reason });
+      // A warning about an unsaved edit (changed or failed) stays: it says more than "stale". A
+      // "kept" notice gives way to the new state, still pointing at the backup.
+      if (had && had.reason !== 'kept') return false;
+      conflicts.set(copy, { repo, file, copy, yours: had?.yours ?? copy, reason });
       return false;
     };
     if (!(await lstat(copy).catch(() => null))) {
@@ -234,15 +236,14 @@ export function createSaveBack(opts: SaveBackOptions) {
     if (displaced) {
       const h = sha(await readFile(displaced));
       const edited = h !== sha(theirs) && !(link && h === link.base);
-      keptAt = displaced;
-      const named = join(dirname(displaced), at.rel.split('/').pop()!);
-      const there = await lstat(named).catch(() => null);
-      // A rename keeps the same file, so a write through an open handle still lands in it.
-      if (!there || there.isFile()) {
-        await rename(displaced, named);
-        keptAt = named;
-      }
-      if (!edited && keptAt === named) keptAt = null; // held nothing new: no need to say
+      // A rename keeps the same file, so a write through an open handle still lands in it. Never onto
+      // an existing backup: that may be the only copy of an earlier edit.
+      const first = join(dirname(displaced), at.rel.split('/').pop()!);
+      // Onto a backup only when it holds the very same bytes (nothing lost), else a free name.
+      const there = await readSmall(first);
+      const named = there && sha(there) === h ? first : await freeName(first);
+      await rename(displaced, named);
+      keptAt = edited ? named : null; // held nothing new: kept, but no need to say
     }
     if (!ok) return false;
     dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });
@@ -261,11 +262,22 @@ export function createSaveBack(opts: SaveBackOptions) {
   async function keep(dir: string, rel: string, data: Buffer): Promise<string> {
     const parts = rel.split('/');
     const folder = await keptFolder(dir, rel);
-    const target = join(folder, parts[parts.length - 1]);
-    const old = await lstat(target).catch(() => null);
-    if (old && !old.isFile()) throw new Error('unsafe file');
+    const first = join(folder, parts[parts.length - 1]);
+    // Already kept with this content: nothing to add. Otherwise never overwrite an earlier backup.
+    const same = await readSmall(first);
+    if (same && sha(same) === sha(data)) return first;
+    const target = await freeName(first);
     await writeAtomic(target, data);
     return target;
+  }
+
+  /** `path` if nothing is there, else `path.1`, `path.2`, ...: a backup never replaces another. */
+  async function freeName(path: string): Promise<string> {
+    if (!(await lstat(path).catch(() => null))) return path;
+    for (let i = 1; ; i++) {
+      const p = `${path}.${i}`;
+      if (!(await lstat(p).catch(() => null))) return p;
+    }
   }
 
   /** One sync at a time per copy: the watcher and a reopen never race. */
