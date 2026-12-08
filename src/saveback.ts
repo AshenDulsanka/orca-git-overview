@@ -26,9 +26,10 @@ export interface SaveConflict {
   /**
    * `changed`: the repo file changed or is gone; `failed`: writing it failed (read-only, locked);
    * `stale`: the repo file changed since the copy was made, and the copy holds no edit of yours;
-   * `kept`: Refresh copy replaced the copy and kept what it held at `yours`.
+   * `kept`: Refresh copy replaced the copy and kept what it held at `yours`;
+   * `unrefreshed`: Refresh copy moved the old copy to `yours` but could not make the new one.
    */
-  reason: 'changed' | 'failed' | 'stale' | 'kept';
+  reason: 'changed' | 'failed' | 'stale' | 'kept' | 'unrefreshed';
 }
 
 interface Link {
@@ -45,6 +46,8 @@ export interface SaveBackOptions {
   verify(repo: string, file: string): Promise<void>;
   /** Watch the copies folder (off in tests, which call `sync` directly). */
   watch?: boolean;
+  /** Tests only: runs after Refresh copy moved the old copy aside, before the new one is made. */
+  afterMoveAside?: () => Promise<void>;
 }
 
 const sha = (b: Buffer): string => createHash('sha256').update(b).digest('hex');
@@ -81,7 +84,7 @@ export function createSaveBack(opts: SaveBackOptions) {
     const d = dirs.get(dir);
     if (!d) return;
     const links = Object.fromEntries(d.links);
-    await writeAtomic(join(dir, MANIFEST), Buffer.from(JSON.stringify({ version: 1, links })));
+    await writeAtomic(join(dir, MANIFEST), Buffer.from(JSON.stringify({ version: 2, links })));
   }
 
   function startWatch(dir: string, d: { watcher: FSWatcher | null }): void {
@@ -118,9 +121,15 @@ export function createSaveBack(opts: SaveBackOptions) {
     const raw = await readSmall(join(dir, MANIFEST));
     try {
       const j = raw ? JSON.parse(raw.toString('utf8')) : null;
-      for (const [k, v] of Object.entries((j?.links ?? {}) as Record<string, Link>))
-        if (typeof v?.repo === 'string' && typeof v.file === 'string' && typeof v.base === 'string')
-          d.links.set(k, { repo: v.repo, file: v.file, base: v.base });
+      const entries = Object.entries((j?.links ?? {}) as Record<string, Link>);
+      for (const [k, v] of entries) {
+        if (typeof v?.repo !== 'string' || typeof v.file !== 'string' || typeof v.base !== 'string') continue;
+        // Version 1 (0.7.0) wrote a conflict on `x` to `x.yours` next to the copies, which could land
+        // on the copy of a real `x.yours` (any letter case, on Windows and macOS). Such a copy is not
+        // trusted to sync: reopening it links it again only if it matches the repo file.
+        if ((j?.version ?? 1) < 2 && k.toLowerCase().endsWith('.yours')) continue;
+        d.links.set(k, { repo: v.repo, file: v.file, base: v.base });
+      }
     } catch {
       /* damaged manifest: start empty */
     }
@@ -227,12 +236,14 @@ export function createSaveBack(opts: SaveBackOptions) {
     }
     let ok = true;
     try {
+      await opts.afterMoveAside?.();
       await writeFile(copy, theirs, { flag: 'wx' });
     } catch {
       ok = false; // the editor made a new copy meanwhile: leave it
     }
     // The displaced copy is never deleted: an editor may still be writing to it through an open handle.
     let keptAt: string | null = null;
+    let backup: string | null = null;
     if (displaced) {
       const h = sha(await readFile(displaced));
       const edited = h !== sha(theirs) && !(link && h === link.base);
@@ -250,9 +261,14 @@ export function createSaveBack(opts: SaveBackOptions) {
           /* taken, or links not supported here: try the next name, else keep the .displaced name */
         }
       }
+      backup = named;
       keptAt = edited || named === displaced ? named : null; // held nothing new: kept, no need to say
     }
-    if (!ok) return false;
+    if (!ok) {
+      // No new copy could be made: say where the old one is (it may be the only copy of an edit).
+      if (backup) conflicts.set(copy, { repo, file, copy, yours: backup, reason: 'unrefreshed' });
+      return false;
+    }
     dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });
     conflicts.delete(copy);
     if (keptAt) conflicts.set(copy, { repo, file, copy, yours: keptAt, reason: 'kept' });

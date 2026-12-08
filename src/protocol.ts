@@ -120,7 +120,7 @@ declare module 'orca' {
     /** Saved copies that could not be written to their repo file (it changed there meanwhile). */
     'file.saveState': {
       input: Record<string, never>;
-      output: { conflicts: { repo: string; file: string; copy: string; yours: string; reason: 'changed' | 'failed' | 'stale' | 'kept' }[] };
+      output: { conflicts: { repo: string; file: string; copy: string; yours: string; reason: 'changed' | 'failed' | 'stale' | 'kept' | 'unrefreshed' }[] };
     };
     'file.dismissConflicts': {
       input: Record<string, never>;
