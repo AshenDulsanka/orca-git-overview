@@ -931,14 +931,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     },
   });
   cleanups.push(() => saveBack.close());
-  // After a restart, copies opened before still save back: reload their links.
-  void pickActive(orca)
-    .then(async (p) => {
-      if (p.kind !== 'found') return;
-      const dir = join(p.ws.path, PREVIEW_DIR, 'files');
-      if ((await lstat(dir).catch(() => null))?.isDirectory()) await saveBack.load(dir);
-    })
-    .catch(() => undefined);
+  // After a restart, copies opened before still save back: load the active workspace's links,
+  // now and whenever the panel lists repos (it does so on every workspace switch).
+  const loadActiveLinks = (): Promise<void> =>
+    pickActive(orca)
+      .then(async (p) => {
+        if (p.kind !== 'found') return;
+        const dir = join(p.ws.path, PREVIEW_DIR, 'files');
+        if ((await lstat(dir).catch(() => null))?.isDirectory()) await saveBack.load(dir);
+      })
+      .catch(() => undefined);
+  void loadActiveLinks();
 
   /** Un file non tracciato non deve uscire dal repo tramite symlink di cartella. */
   async function assertInside(repo: string, file: string): Promise<void> {
@@ -1121,6 +1124,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const t0 = Date.now();
     const { root, source, repos } = await scanRepos();
     void updateStatusBar(repos);
+    void loadActiveLinks();
     return { root, source, repos, tookMs: Date.now() - t0 };
   });
 
@@ -1234,7 +1238,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /**
    * Opens a repo file in the central editor. Inside the active workspace: the file itself.
-   * Outside it: a copy in the active workspace (edits to the copy never reach the repo).
+   * Outside it: a copy in the active workspace; saving the copy writes it to the repo file (saveback.ts).
    */
   async function openRepoFile(
     repoPath: string,

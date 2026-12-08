@@ -83,6 +83,25 @@ test('saveback: refused by verify or file gone means no write, edit kept', async
   }
 });
 
+test('saveback: the watcher saves a changed copy and skips its own files', async () => {
+  const s = setup();
+  const sb = createSaveBack({ verify: async () => undefined, watch: true });
+  try {
+    const content = readFileSync(join(s.repo, 'README.md'));
+    await sb.track(s.copies, s.copy, s.repo, 'README.md', content);
+    writeFileSync(s.copy, 'watched\n');
+    writeFileSync(s.copy + '.yours', 'ignored\n');
+    const deadline = Date.now() + 5_000;
+    while (readFileSync(join(s.repo, 'README.md'), 'utf8') !== 'watched\n' && Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 100));
+    assert.equal(readFileSync(join(s.repo, 'README.md'), 'utf8'), 'watched\n');
+    assert.deepEqual(sb.conflicts(), []);
+  } finally {
+    sb.close();
+    s.done();
+  }
+});
+
 test('saveback: links survive a restart through the manifest; unknown files are ignored', async () => {
   const s = setup();
   try {
