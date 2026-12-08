@@ -161,8 +161,10 @@ export function createSaveBack(opts: SaveBackOptions) {
       const content = await read();
       try {
         await writeFile(copy, content, { flag: 'wx' });
-      } catch {
-        return warn('stale'); // the editor created it meanwhile: leave it, never overwrite
+      } catch (e) {
+        // The editor created it meanwhile: leave it, never overwrite. Any other failure is an error.
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') return warn('stale');
+        throw e;
       }
       links.set(rel, { repo, file, base: sha(content) });
       conflicts.delete(copy);
@@ -203,26 +205,57 @@ export function createSaveBack(opts: SaveBackOptions) {
     const st = await lstat(copy).catch(() => null);
     if (st && !st.isFile()) return false;
     const theirs = await read();
-    const mine = st ? await readFile(copy).catch(() => null) : null;
-    if (st && !mine) return false;
-    if (mine && sha(mine) !== sha(theirs) && !(link && sha(mine) === link.base)) {
+    let displaced: string | null = null;
+    if (st) {
+      // Move the copy aside in one step: whatever is on disk at that instant (even a save that just
+      // landed) is what gets checked and kept. If the folder for it cannot be made, nothing changes.
+      let folder: string;
       try {
-        await keep(at.dir, at.rel, mine);
+        folder = await keptFolder(at.dir, at.rel);
+      } catch {
+        return false;
+      }
+      displaced = join(folder, `.displaced.${Date.now()}.${Math.random().toString(36).slice(2)}`);
+      try {
+        await rename(copy, displaced);
       } catch {
         return false;
       }
     }
-    await writeAtomic(copy, theirs);
+    let ok = true;
+    try {
+      await writeFile(copy, theirs, { flag: 'wx' });
+    } catch {
+      ok = false; // the editor made a new copy meanwhile: leave it
+    }
+    if (displaced) {
+      const old = await readFile(displaced);
+      const h = sha(old);
+      // Nothing to keep when it held the last synced version or already the repo version.
+      if (h === sha(theirs) || (link && h === link.base)) await rm(displaced, { force: true });
+      else {
+        const kept = join(dirname(displaced), at.rel.split('/').pop()!);
+        const there = await lstat(kept).catch(() => null);
+        // Not a plain file there: leave the displaced copy under its own name, still kept.
+        if (!there || there.isFile()) await rename(displaced, kept);
+      }
+    }
+    if (!ok) return false;
     dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });
     conflicts.delete(copy);
     await saveManifest(at.dir);
     return true;
   }
 
+  /** `kept/<folders of rel>` next to the copies folder, made one real folder at a time. */
+  function keptFolder(dir: string, rel: string): Promise<string> {
+    return safeDirs(dirname(dir), [KEPT, ...rel.split('/').slice(0, -1)]);
+  }
+
   /** Writes `data` to `kept/<rel>` next to the copies folder; throws if that is unsafe. */
   async function keep(dir: string, rel: string, data: Buffer): Promise<string> {
     const parts = rel.split('/');
-    const folder = await safeDirs(dirname(dir), [KEPT, ...parts.slice(0, -1)]);
+    const folder = await keptFolder(dir, rel);
     const target = join(folder, parts[parts.length - 1]);
     const old = await lstat(target).catch(() => null);
     if (old && !old.isFile()) throw new Error('unsafe file');

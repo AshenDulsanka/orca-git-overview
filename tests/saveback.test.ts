@@ -19,7 +19,7 @@ function setup(name = 'README.md', watch = false) {
   /** What the worker does on open. */
   const open = (read = readRepo) => sb.track(copies, copy, repo, name, read);
   /** The panel's "Refresh copy". */
-  const refresh = () => sb.refresh(copy, repo, name, readRepo);
+  const refresh = (read = readRepo) => sb.refresh(copy, repo, name, read);
   const repoText = () => readFileSync(join(repo, name), 'utf8');
   const copyText = () => readFileSync(copy, 'utf8');
   return { root, repo, copies, copy, kept, sb, open, refresh, repoText, copyText, done: () => rmSync(root, { recursive: true, force: true }) };
@@ -281,6 +281,48 @@ test('saveback: links survive a restart through the manifest; unknown files are 
     assert.equal(await again.sync(s.copy), 'saved');
     assert.equal(s.repoText(), 'after restart\n');
     assert.equal(await again.sync(join(s.copies, MANIFEST)), 'untracked');
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a save that lands during Refresh copy is what gets kept', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
+    assert.equal(await s.open(), false); // stale
+    const ok = await s.refresh(async () => {
+      writeFileSync(s.copy, 'saved during refresh\n'); // lands right before the copy is replaced
+      return readFileSync(join(s.repo, 'README.md'));
+    });
+    assert.equal(ok, true);
+    assert.equal(s.copyText(), 'theirs\n');
+    assert.equal(readFileSync(s.kept, 'utf8'), 'saved during refresh\n');
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: Refresh copy of an untouched stale copy keeps nothing', async () => {
+  const s = setup();
+  try {
+    await s.open();
+    writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
+    assert.equal(await s.refresh(), true);
+    assert.equal(s.copyText(), 'theirs\n');
+    assert.equal(existsSync(s.kept), false);
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: a first open that cannot create the copy fails loudly, not as stale', async () => {
+  const s = setup();
+  try {
+    const missing = join(s.copies, 'no-such-folder', 'README.md');
+    await assert.rejects(s.sb.track(s.copies, missing, s.repo, 'README.md', async () => Buffer.from('x')));
+    assert.deepEqual(s.sb.conflicts(), []);
   } finally {
     s.done();
   }
