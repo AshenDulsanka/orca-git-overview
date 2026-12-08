@@ -119,23 +119,70 @@ export function createSaveBack(opts: SaveBackOptions) {
     startWatch(dir, d);
   }
 
-  /** Called before the copy is (re)written from the repo: `content` is what the repo holds now. */
-  async function track(dir: string, copy: string, repo: string, file: string, content: Buffer): Promise<void> {
+  /**
+   * Called before the copy is (re)written from the repo. An edit still waiting in the copy is saved
+   * (or kept) first, then `read` gets what the repo holds now. Returns that content for the caller to
+   * write to the copy, or null when the waiting edit could be kept nowhere else: the caller must then
+   * open the copy as it is, not overwrite it.
+   */
+  async function track(
+    dir: string,
+    copy: string,
+    repo: string,
+    file: string,
+    read: () => Promise<Buffer>,
+  ): Promise<Buffer | null> {
     const rel = relOf(dir, copy);
     if (!rel) throw new Error('copy outside its folder');
     await load(dir);
-    dirs.get(dir)!.links.set(rel, { repo, file, base: sha(content) });
+    const links = dirs.get(dir)!.links;
+    const old = links.get(rel);
+    if (old) {
+      clearTimeout(timers.get(copy));
+      timers.delete(copy);
+      await sync(copy);
+      const mine = await readSmall(copy);
+      const kept = conflicts.get(copy);
+      if (mine && sha(mine) !== old.base && !(kept && kept.yours !== copy)) {
+        conflicts.set(copy, { repo: old.repo, file: old.file, yours: copy, reason: kept?.reason ?? 'failed' });
+        return null;
+      }
+    }
+    const content = await read();
+    links.set(rel, { repo, file, base: sha(content) });
     conflicts.delete(copy);
     await saveManifest(dir);
+    return content;
   }
 
+  /** One sync at a time per copy: the watcher and a reopen never race. */
+  const running = new Map<string, Promise<SyncResult>>();
+
   /** The copy changed: write it to the repo file if that file is still as the copy started. */
-  async function sync(copy: string): Promise<SyncResult> {
-    try {
-      return await syncOnce(copy);
-    } catch {
-      return 'refused';
+  function sync(copy: string): Promise<SyncResult> {
+    const next = (running.get(copy) ?? Promise.resolve<SyncResult>('same'))
+      .catch(() => 'refused' as const)
+      .then(() => syncOnce(copy))
+      .catch(() => 'refused' as const);
+    running.set(copy, next);
+    void next.then(() => {
+      if (running.get(copy) === next) running.delete(copy);
+    });
+    return next;
+  }
+
+  /** Creates `parts` under `base` one real folder at a time; throws on a link or a file. */
+  async function safeDirs(base: string, parts: string[]): Promise<string> {
+    const top = await lstat(base);
+    if (top.isSymbolicLink() || !top.isDirectory()) throw new Error('unsafe folder');
+    let cur = base;
+    for (const p of parts) {
+      cur = join(cur, p);
+      const st = await lstat(cur).catch(() => null);
+      if (!st) await mkdir(cur);
+      else if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('unsafe folder');
     }
+    return cur;
   }
 
   async function syncOnce(copy: string): Promise<SyncResult> {
@@ -156,9 +203,18 @@ export function createSaveBack(opts: SaveBackOptions) {
     const mineHash = sha(mine);
     if (mineHash === link.base) return 'same';
     const keepYours = async (reason: SaveConflict['reason'] = 'changed'): Promise<SyncResult> => {
-      const yours = join(dirname(dir!), KEPT, ...rel!.split('/'));
-      await mkdir(dirname(yours), { recursive: true });
-      await writeAtomic(yours, mine);
+      const parts = rel!.split('/');
+      let yours = copy; // if it cannot be kept elsewhere, the copy itself holds it (track won't overwrite)
+      try {
+        const folder = await safeDirs(dirname(dir!), [KEPT, ...parts.slice(0, -1)]);
+        const target = join(folder, parts[parts.length - 1]);
+        const old = await lstat(target).catch(() => null);
+        if (old && !old.isFile()) throw new Error('unsafe file');
+        await writeAtomic(target, mine);
+        yours = target;
+      } catch {
+        reason = 'failed';
+      }
       conflicts.set(copy, { repo: link.repo, file: link.file, yours, reason });
       return 'conflict';
     };

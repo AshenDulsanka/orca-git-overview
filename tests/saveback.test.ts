@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createSaveBack, MANIFEST } from '../src/saveback';
 
-function setup(name = 'README.md') {
+function setup(name = 'README.md', watch = false) {
   const root = mkdtempSync(join(tmpdir(), 'saveback-'));
   const repo = join(root, 'repo');
   const copies = join(root, 'ws', '.orca-overview', 'files');
@@ -14,11 +14,12 @@ function setup(name = 'README.md') {
   writeFileSync(join(repo, name), 'old\n');
   const copy = join(copies, 'repo', name);
   const kept = join(root, 'ws', '.orca-overview', 'kept', 'repo', name);
-  const sb = createSaveBack({ verify: async () => undefined });
+  const sb = createSaveBack({ verify: async () => undefined, watch });
+  /** What the worker does on open: track, then write the copy unless told not to. */
   const open = async () => {
-    const content = readFileSync(join(repo, name));
-    await sb.track(copies, copy, repo, name, content);
-    writeFileSync(copy, content);
+    const content = await sb.track(copies, copy, repo, name, async () => readFileSync(join(repo, name)));
+    if (content) writeFileSync(copy, content);
+    return content;
   };
   const repoText = () => readFileSync(join(repo, name), 'utf8');
   return { root, repo, copies, copy, kept, sb, open, repoText, done: () => rmSync(root, { recursive: true, force: true }) };
@@ -82,7 +83,7 @@ test('saveback: refused by verify or file gone means no write, edit kept', async
       },
     });
     writeFileSync(join(s.repo, 'README.md'), 'old\n');
-    await sb2.track(s.copies, s.copy, s.repo, 'README.md', Buffer.from('old\n'));
+    await sb2.track(s.copies, s.copy, s.repo, 'README.md', async () => Buffer.from('old\n'));
     writeFileSync(s.copy, 'x\n');
     assert.equal(await sb2.sync(s.copy), 'conflict');
     assert.equal(s.repoText(), 'old\n');
@@ -115,7 +116,7 @@ test('saveback: the watcher saves repo files ending in .tmp or .yours like any o
     const s = setup(name);
     const sb = createSaveBack({ verify: async () => undefined, watch: true });
     try {
-      await sb.track(s.copies, s.copy, s.repo, name, readFileSync(join(s.repo, name)));
+      await sb.track(s.copies, s.copy, s.repo, name, async () => readFileSync(join(s.repo, name)));
       writeFileSync(s.copy, 'watched\n');
       await waitFor(() => s.repoText() === 'watched\n');
       assert.equal(s.repoText(), 'watched\n', name);
@@ -139,6 +140,76 @@ test('saveback: links survive a restart through the manifest; unknown files are 
     assert.equal(await again.sync(s.copy), 'saved');
     assert.equal(s.repoText(), 'after restart\n');
     assert.equal(await again.sync(join(s.copies, MANIFEST)), 'untracked');
+  } finally {
+    s.done();
+  }
+});
+
+test('saveback: reopening right after a save writes the save first, never discards it', async () => {
+  const s = setup('README.md', true);
+  try {
+    await s.open();
+    writeFileSync(s.copy, 'just saved\n');
+    await s.open(); // before the watcher's 300 ms delay
+    assert.equal(s.repoText(), 'just saved\n');
+    assert.equal(readFileSync(s.copy, 'utf8'), 'just saved\n');
+  } finally {
+    s.sb.close();
+    s.done();
+  }
+});
+
+test('saveback: reopening right after a save to a read-only file keeps the edit in kept/', async () => {
+  const s = setup('README.md', true);
+  const target = join(s.repo, 'README.md');
+  try {
+    await s.open();
+    chmodSync(target, 0o444);
+    writeFileSync(s.copy, 'mine\n');
+    await s.open();
+    assert.equal(readFileSync(s.kept, 'utf8'), 'mine\n');
+    assert.equal(s.repoText(), 'old\n');
+  } finally {
+    chmodSync(target, 0o644);
+    s.sb.close();
+    s.done();
+  }
+});
+
+test('saveback: when the edit cannot be kept anywhere, reopening leaves the copy untouched', async () => {
+  const s = setup();
+  const target = join(s.repo, 'README.md');
+  try {
+    await s.open();
+    // kept/ is blocked by a file, and the repo file is read-only.
+    writeFileSync(join(s.copies, '..', 'kept'), 'not a folder');
+    chmodSync(target, 0o444);
+    writeFileSync(s.copy, 'only here\n');
+    assert.equal(await s.sb.sync(s.copy), 'conflict');
+    const c = s.sb.conflicts()[0];
+    assert.equal(c.yours, s.copy);
+    assert.equal(c.reason, 'failed');
+    assert.equal(await s.open(), null);
+    assert.equal(readFileSync(s.copy, 'utf8'), 'only here\n');
+    assert.equal(s.sb.conflicts()[0].yours, s.copy);
+  } finally {
+    chmodSync(target, 0o644);
+    s.done();
+  }
+});
+
+test('saveback: a linked kept/ folder is never followed', async () => {
+  const s = setup();
+  const outside = join(s.root, 'outside');
+  mkdirSync(outside);
+  try {
+    symlinkSync(outside, join(s.copies, '..', 'kept'), 'junction');
+    await s.open();
+    writeFileSync(join(s.repo, 'README.md'), 'theirs\n');
+    writeFileSync(s.copy, 'mine\n');
+    assert.equal(await s.sb.sync(s.copy), 'conflict');
+    assert.equal(existsSync(join(outside, 'repo', 'README.md')), false);
+    assert.equal(s.sb.conflicts()[0].yours, s.copy);
   } finally {
     s.done();
   }

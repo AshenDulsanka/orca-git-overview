@@ -1266,10 +1266,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const target = join(folder, parts[parts.length - 1]);
     const old = await lstat(target).catch(() => null);
     if (old && !old.isFile()) return { opened: false, reason: 'preview-dir-unsafe' };
-    const content = await readFile(src);
-    // Tracked first: the watcher then sees the copy equal to the repo file and writes nothing back.
-    await saveBack.track(join(dir, 'files'), target, repoPath, file, content);
-    await writeAtomic(target, content);
+    // Tracked first: a waiting edit is saved, and the watcher then sees the copy equal to the repo
+    // file and writes nothing back. Null: that edit could be kept nowhere else, so the copy opens as is.
+    const content = await saveBack.track(join(dir, 'files'), target, repoPath, file, () => readFile(src));
+    if (content) await writeAtomic(target, content);
     await openInEditor(spot.ws, inWorkspace(spot, `${PREVIEW_DIR}/${parts.join('/')}`), line);
     return { opened: true };
   }
