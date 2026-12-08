@@ -69,7 +69,7 @@ test('saveback: a repo file changed elsewhere is never overwritten; refresh keep
     assert.equal(s.copyText(), 'theirs\n');
     assert.equal(readFileSync(s.kept, 'utf8'), 'mine\n');
     assert.equal(s.sb.conflicts()[0].reason, 'kept');
-    assert.equal(s.sb.conflicts()[0].yours, s.kept);
+    assert.equal(readFileSync(s.sb.conflicts()[0].yours, 'utf8'), 'mine\n');
   } finally {
     s.done();
   }
@@ -375,7 +375,11 @@ test('saveback: a second refresh never replaces the backup made by the first', a
     assert.equal(await s.refresh(), true); // the copy is untouched now
     assert.equal(s.copyText(), 'theirs 2\n');
     assert.equal(readFileSync(s.kept, 'utf8'), 'unsynced edit\n');
-    assert.equal(readFileSync(s.kept + '.1', 'utf8'), 'theirs 1\n');
+    // Every backup is still there, each under its own name.
+    const { readdirSync } = await import('node:fs');
+    const kept = readdirSync(join(s.kept, '..')).map((n) => readFileSync(join(s.kept, '..', n), 'utf8'));
+    assert.ok(kept.includes('theirs 1\n'));
+    assert.equal(kept.filter((t) => t === 'unsynced edit\n').length >= 1, true);
   } finally {
     s.done();
   }
@@ -394,7 +398,7 @@ test('saveback: a later stale state replaces a kept notice and still shows the b
     assert.equal(await s.open(), false);
     const c = s.sb.conflicts()[0];
     assert.equal(c.reason, 'stale');
-    assert.equal(c.yours, s.kept);
+    assert.equal(readFileSync(c.yours, 'utf8'), 'unsynced edit\n');
   } finally {
     s.done();
   }

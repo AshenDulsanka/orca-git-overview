@@ -7,7 +7,7 @@
 // repo moved on, the panel offers "Refresh copy", which keeps the old copy under `kept/` first.
 import { createHash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link as hardLink, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 export const MANIFEST = '.sync.json';
@@ -236,14 +236,21 @@ export function createSaveBack(opts: SaveBackOptions) {
     if (displaced) {
       const h = sha(await readFile(displaced));
       const edited = h !== sha(theirs) && !(link && h === link.base);
-      // A rename keeps the same file, so a write through an open handle still lands in it. Never onto
-      // an existing backup: that may be the only copy of an earlier edit.
+      // Published under its readable name, or a unique one, never over another backup: a hard link
+      // fails if the name is taken, and keeps the same file (an open handle still writes into it).
+      let named = displaced;
       const first = join(dirname(displaced), at.rel.split('/').pop()!);
-      // Onto a backup only when it holds the very same bytes (nothing lost), else a free name.
-      const there = await readSmall(first);
-      const named = there && sha(there) === h ? first : await freeName(first);
-      await rename(displaced, named);
-      keptAt = edited ? named : null; // held nothing new: kept, but no need to say
+      for (const candidate of [first, uniqueName(first), uniqueName(first)]) {
+        try {
+          await hardLink(displaced, candidate);
+          await rm(displaced, { force: true }); // only the extra name; the file lives on as candidate
+          named = candidate;
+          break;
+        } catch {
+          /* taken, or links not supported here: try the next name, else keep the .displaced name */
+        }
+      }
+      keptAt = edited || named === displaced ? named : null; // held nothing new: kept, no need to say
     }
     if (!ok) return false;
     dirs.get(at.dir)!.links.set(at.rel, { repo, file, base: sha(theirs) });
@@ -263,22 +270,24 @@ export function createSaveBack(opts: SaveBackOptions) {
     const parts = rel.split('/');
     const folder = await keptFolder(dir, rel);
     const first = join(folder, parts[parts.length - 1]);
-    // Already kept with this content: nothing to add. Otherwise never overwrite an earlier backup.
+    // Already kept with this content: nothing to add.
     const same = await readSmall(first);
     if (same && sha(same) === sha(data)) return first;
-    const target = await freeName(first);
-    await writeAtomic(target, data);
-    return target;
+    // Created exclusively (`wx`): never over another backup, even one made at the same moment.
+    for (const target of [first, uniqueName(first), uniqueName(first), uniqueName(first)]) {
+      try {
+        await writeFile(target, data, { flag: 'wx' });
+        return target;
+      } catch {
+        /* taken (or not a file there): try the next name */
+      }
+    }
+    throw new Error('no free backup name');
   }
 
-  /** `path` if nothing is there, else `path.1`, `path.2`, ...: a backup never replaces another. */
-  async function freeName(path: string): Promise<string> {
-    if (!(await lstat(path).catch(() => null))) return path;
-    for (let i = 1; ; i++) {
-      const p = `${path}.${i}`;
-      if (!(await lstat(p).catch(() => null))) return p;
-    }
-  }
+  /** `path.<time>-<random>`: a name no other backup takes. */
+  const uniqueName = (path: string): string =>
+    `${path}.${new Date().toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`;
 
   /** One sync at a time per copy: the watcher and a reopen never race. */
   const running = new Map<string, Promise<SyncResult>>();
