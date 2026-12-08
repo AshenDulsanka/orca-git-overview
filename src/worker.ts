@@ -23,6 +23,7 @@ import { makeT, resolveLang, type Translate } from '../shared/i18n';
 import { iconIds, normalizeIconTheme, type IconTheme } from '../shared/icons';
 import { statusBarState, summarize } from '../shared/summary';
 import { pickWorkspace, type WsPick } from '../shared/workspace';
+import { createSaveBack } from './saveback';
 import type {
   Branch,
   ChangedFile,
@@ -917,6 +918,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     return path;
   }
 
+  // Copies of outside files: saving one writes it to the real repo file (see saveback.ts).
+  const saveBack = createSaveBack({
+    watch: true,
+    verify: async (repo, file) => {
+      await assertRepo(repo);
+      assertRel(file);
+      const st = await lstat(join(repo, file)).catch(() => null);
+      if (st?.isSymbolicLink()) throw new Error('link');
+      // Throws for a file gone from the repo too: the edit is then kept as `.yours`, never written.
+      await assertInside(repo, file);
+    },
+  });
+  cleanups.push(() => saveBack.close());
+  // After a restart, copies opened before still save back: reload their links.
+  void pickActive(orca)
+    .then(async (p) => {
+      if (p.kind !== 'found') return;
+      const dir = join(p.ws.path, PREVIEW_DIR, 'files');
+      if ((await lstat(dir).catch(() => null))?.isDirectory()) await saveBack.load(dir);
+    })
+    .catch(() => undefined);
+
   /** Un file non tracciato non deve uscire dal repo tramite symlink di cartella. */
   async function assertInside(repo: string, file: string): Promise<void> {
     const [base, target] = await Promise.all([
@@ -1239,7 +1262,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const target = join(folder, parts[parts.length - 1]);
     const old = await lstat(target).catch(() => null);
     if (old && !old.isFile()) return { opened: false, reason: 'preview-dir-unsafe' };
-    await writeAtomic(target, await readFile(src));
+    const content = await readFile(src);
+    // Tracked first: the watcher then sees the copy equal to the repo file and writes nothing back.
+    await saveBack.track(join(dir, 'files'), target, repoPath, file, content);
+    await writeAtomic(target, content);
     await openInEditor(spot.ws, inWorkspace(spot, `${PREVIEW_DIR}/${parts.join('/')}`), line);
     return { opened: true };
   }
@@ -1285,6 +1311,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('file.open', async ({ repoPath, file, line }) => {
     await assertRepo(repoPath);
     return openRepoFile(repoPath, file, line);
+  });
+
+  orca.panels.handle('file.saveState', async () => ({ conflicts: saveBack.conflicts() }));
+  orca.panels.handle('file.dismissConflicts', async () => {
+    saveBack.dismiss();
+    return { ok: true };
   });
 
   orca.panels.handle('repo.search', async ({ path, query, matchCase, regex, word }) => {
