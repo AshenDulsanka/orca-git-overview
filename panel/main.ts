@@ -1,4 +1,5 @@
 // Pannello HTML (DOM) di Git Overview: repo, modifiche con diff affiancato, branch, storico.
+import { decorations } from '../shared/decorate';
 import { layoutGraph, renderGraphSvg, type GraphLayout } from '../shared/graph';
 import {
   dateLocale,
@@ -1751,6 +1752,8 @@ function treeNodes<T extends FileEntry>(
   prefix = '',
   /** An unlisted ignored folder is shown open: load it (`retry`: opened by the user). Returns the text to show. */
   onPending?: (dir: string, retry: boolean) => string,
+  /** Status letter of a folder (`src/a/`) with changes inside: coloured with a dot, like VS Code. */
+  dirCode?: (path: string) => string | undefined,
 ): Node[] {
   const out: Node[] = [];
   for (const d of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1767,17 +1770,20 @@ function treeNodes<T extends FileEntry>(
         return;
       }
       if (!body.hasChildNodes())
-        body.append(...treeNodes(cur, scope, row, lazy, depth + 1, path, onPending));
+        body.append(...treeNodes(cur, scope, row, lazy, depth + 1, path, onPending, dirCode));
     };
     if (open) fill();
     let icon = folderIcon(name, open);
+    const code = cur.ignored ? undefined : dirCode?.(path);
+    const cls = code ? stClass(code) : '';
     const summary = h(
       'summary',
       { class: 'row-item dir-row' + (cur.ignored ? ' ign' : ''), style: indent(depth) },
       svgIcon('chevron', 'ico chev'),
       icon,
-      h('span', { class: 'rname' }, name),
+      h('span', { class: `rname ${cls}` }, name),
       h('span', { class: 'cnt' }, cur.pending ? '' : String(countFiles(cur))),
+      code && h('span', { class: `code dot ${cls}`, title: t('dirChanged') }, '●'),
     );
     const det = h('details', { open }, summary, body);
     // A <details> created open also fires `toggle`: only a real closed-to-open change is a reopen.
@@ -1806,7 +1812,7 @@ const statNum = (n: number | null, cls: string, sign: string): Child =>
 function fileRow(f: FileEntry, depth: number, flat: boolean, selected: boolean, onclick: () => void): HTMLElement {
   const i = f.path.lastIndexOf('/');
   const dir = flat && i >= 0 ? f.path.slice(0, i) : '';
-  const cls = f.code ? `st-${f.code === '?' ? 'q' : f.code}` : '';
+  const cls = f.code ? stClass(f.code) : '';
   return h(
     'div',
     {
@@ -1827,6 +1833,8 @@ function fileRow(f: FileEntry, depth: number, flat: boolean, selected: boolean, 
     ),
   );
 }
+
+const stClass = (code: string): string => `st-${code === '?' ? 'q' : code}`;
 
 const STATUS_KEY: Record<string, Key> = {
   M: 'stM',
@@ -1949,8 +1957,16 @@ function splitter(list: HTMLElement, detail: HTMLElement): HTMLElement {
 const MAX_FLAT = 500;
 
 function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElement {
+  // Changed files and their folders are coloured with a status letter, like VS Code's explorer.
+  const deco = decorations(S.selected === repo.path ? S.files : []);
   const row = (f: FileEntry, depth: number, flat: boolean) =>
-    fileRow(f, depth, flat, f.path === T.sel, () => void viewFile(repo, f.path));
+    fileRow(
+      f.ignored ? f : { ...f, code: deco.files.get(f.path) ?? '' },
+      depth,
+      flat,
+      f.path === T.sel,
+      () => void viewFile(repo, f.path),
+    );
   const q = S.treeFilter.trim().toLowerCase();
   const all = [...T.files, ...[...T.dirFiles.values()].flat()];
   const flat = q ? all.filter((f) => f.path.toLowerCase().includes(q)) : all;
@@ -2002,6 +2018,7 @@ function filesListing(repo: RepoStatus, T: NonNullable<typeof S.tree>): HTMLElem
         void loadIgnoredDirs(T, [dir]);
         return t('loading');
       },
+      (path) => deco.dirs.get(path),
     ),
   );
 }
@@ -2476,7 +2493,8 @@ img.ticon { object-fit:contain }
 .cnt { font-size:11px; color:var(--dim); min-width:16px; text-align:right }
 .code { flex:none; width:12px; text-align:center; font-weight:700; font-size:11px }
 .st-M { color:var(--c-warn) } .st-A, .st-q { color:var(--c-ok) } .st-D { color:var(--c-danger); text-decoration:line-through } .st-R, .st-C { color:var(--c-info) } .st-U { color:var(--c-conflict) } .st-T { color:var(--c-purple) }
-.code.st-D { text-decoration:none }
+.code.st-D, .dir-row .rname.st-D { text-decoration:none }
+.code.dot { font-size:9px }
 .add, .del { font-size:11px } .add { color:var(--c-ok) } .del { color:var(--c-danger) }
 /* sezioni e alberi */
 details > summary { list-style:none } summary::-webkit-details-marker { display:none }

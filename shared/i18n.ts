@@ -117,6 +117,7 @@ const en = {
   stT: 'Type changed',
   stU: 'Conflict',
   stQ: 'Untracked',
+  dirChanged: 'Has changes inside',
   // storico file
   tipHistory: 'File history: commits that touched this file (follows renames)',
   tipCloseHistory: 'Close history',
@@ -266,6 +267,7 @@ const it: Record<Key, string> = {
   stT: 'Tipo cambiato',
   stU: 'Conflitto',
   stQ: 'Non tracciato',
+  dirChanged: 'Contiene modifiche',
   tipHistory: 'Storico file: commit che hanno toccato questo file (segue le rinomine)',
   tipCloseHistory: 'Chiudi lo storico',
   historyOf: 'Storico di {file}',
