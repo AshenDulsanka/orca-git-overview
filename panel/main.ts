@@ -95,7 +95,7 @@ const S = {
   repoFilter: '',
   tab: 'files' as Tab,
   /** Saved copies of outside files that could not be written to their repo (changed there meanwhile). */
-  saveConflicts: [] as { repo: string; file: string; yours: string }[],
+  saveConflicts: [] as { repo: string; file: string; copy: string; yours: string; reason: 'changed' | 'failed' | 'stale' | 'kept' | 'unrefreshed' }[],
   selected: null as string | null,
   files: [] as ChangedFile[],
   filesTotal: 0,
@@ -1339,7 +1339,30 @@ function notes(): Child[] {
             render();
           },
         },
-        t('saveConflict', { file: `${c.repo.split(/[\\/]/).pop()}/${c.file}`, yours: c.yours }),
+        t(c.reason === 'failed' ? 'saveFailed' : c.reason === 'stale' ? 'saveStale' : c.reason === 'kept' ? 'refreshKept' : c.reason === 'unrefreshed' ? 'refreshUnmade' : 'saveConflict', {
+          file: `${c.repo.split(/[\\/]/).pop()}/${c.file}`,
+          yours: c.yours,
+        }),
+        c.reason === 'stale' && c.yours !== c.copy && ` ${t('keptAt', { yours: c.yours })}`,
+        ' ',
+        c.reason !== 'kept' &&
+        h(
+          'button',
+          {
+            class: 'btn',
+            title: t('tipRefreshCopy'),
+            onclick: (e: Event) => {
+              e.stopPropagation();
+              void req('file.refreshCopy', { copy: c.copy })
+                .then((r) => {
+                  if (!r.ok) S.note = t('refreshCopyFailed');
+                  render();
+                })
+                .catch(() => undefined);
+            },
+          },
+          t('refreshCopy'),
+        ),
       ),
     ),
     S.note &&
