@@ -93,7 +93,9 @@ const S = {
   fetching: new Set<string>(),
   onlyDirty: false,
   repoFilter: '',
-  tab: 'changes' as Tab,
+  tab: 'files' as Tab,
+  /** Saved copies of outside files that could not be written to their repo (changed there meanwhile). */
+  saveConflicts: [] as { repo: string; file: string; yours: string }[],
   selected: null as string | null,
   files: [] as ChangedFile[],
   filesTotal: 0,
@@ -426,6 +428,7 @@ let watchToken = 0;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** Without a folder watcher (unsupported here), how often the open repo is checked instead. */
 const POLL_FALLBACK_MS = 10_000;
+const SAVE_POLL_MS = 3_000;
 
 /** What is on screen for the open repo, loaded again: status, Changes, Files, Graph, Search. */
 function reloadOpenRepo(path: string): void {
@@ -1324,6 +1327,21 @@ function viewSummary(): HTMLElement {
 function notes(): Child[] {
   return [
     S.failure && h('div', { class: 'note err' }, S.failure),
+    ...S.saveConflicts.map((c) =>
+      h(
+        'div',
+        {
+          class: 'note warn',
+          title: t('tipDismiss'),
+          onclick: () => {
+            S.saveConflicts = [];
+            void req('file.dismissConflicts', {}).catch(() => undefined);
+            render();
+          },
+        },
+        t('saveConflict', { file: `${c.repo.split(/[\\/]/).pop()}/${c.file}`, yours: c.yours }),
+      ),
+    ),
     S.note &&
       h(
         'div',
@@ -2198,8 +2216,8 @@ function viewSearch(repo: RepoStatus): HTMLElement {
 
 function viewRepo(repo: RepoStatus): HTMLElement {
   const tabs: [Tab, string, number | null][] = [
-    ['changes', t('tabChanges'), S.files.length || null],
     ['files', t('tabFiles'), null],
+    ['changes', t('tabChanges'), S.files.length || null],
     ['search', t('tabSearch'), null],
     ['branches', t('tabBranches'), null],
     ['graph', t('tabGraph'), null],
@@ -2589,6 +2607,18 @@ void (async () => {
     })
     .catch(() => undefined);
   await refresh();
+  // Saving a copy of an outside file writes it to its repo; a refused save is shown here.
+  const pollSaves = (): void => {
+    void req('file.saveState', {})
+      .then((r) => {
+        if (JSON.stringify(r.conflicts) === JSON.stringify(S.saveConflicts)) return;
+        S.saveConflicts = r.conflicts;
+        render();
+      })
+      .catch(() => undefined)
+      .finally(() => setTimeout(pollSaves, SAVE_POLL_MS));
+  };
+  pollSaves();
   if (view?.selected && S.repos.some((r) => r.path === view.selected)) await select(view.selected);
   // Switching workspace: show the new folder's repos at once (names, plus the last statuses seen
   // there), then load fresh statuses.

@@ -117,6 +117,15 @@ declare module 'orca' {
       input: { repoPath: string; file: string; line?: number };
       output: { opened: boolean; reason?: OpenFailure };
     };
+    /** Saved copies that could not be written to their repo file (it changed there meanwhile). */
+    'file.saveState': {
+      input: Record<string, never>;
+      output: { conflicts: { repo: string; file: string; yours: string }[] };
+    };
+    'file.dismissConflicts': {
+      input: Record<string, never>;
+      output: { ok: boolean };
+    };
     /**
      * `git grep` in the repo: tracked and new non-ignored files, text only. Case-insensitive unless
      * `matchCase`; `regex` = extended regex, else a fixed string; `word` = whole words only.
