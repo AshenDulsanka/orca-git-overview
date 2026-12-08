@@ -1,15 +1,16 @@
 // Save-back for file copies of repos outside the active workspace. Orca can only open files inside
 // the active workspace, so such a file opens as a copy under `.orca-overview/files/`. When the copy
 // is saved, its content is written to the real repo file, unless that file changed elsewhere since
-// the copy was made: then nothing in the repo is touched, the edit is kept next to the copy as
-// `<name>.yours`, and the panel shows a conflict.
+// the copy was made, or the write fails: then the edit is kept under `.orca-overview/kept/` (outside
+// the watched copies folder, so it never collides with a copy) and the panel shows a warning.
 import { createHash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 export const MANIFEST = '.sync.json';
-export const YOURS = '.yours';
+/** Sibling of the copies folder that keeps edits which could not be written to the repo. */
+export const KEPT = 'kept';
 const SETTLE_MS = 300;
 const MAX_BYTES = 5 << 20;
 
@@ -18,6 +19,8 @@ export interface SaveConflict {
   file: string;
   /** Where the edit that could not be saved was kept. */
   yours: string;
+  /** `changed`: the repo file changed or is gone; `failed`: writing it failed (read-only, locked). */
+  reason: 'changed' | 'failed';
 }
 
 interface Link {
@@ -79,14 +82,14 @@ export function createSaveBack(opts: SaveBackOptions) {
       d.watcher = watch(dir, { recursive: true }, (_e, name) => {
         if (typeof name !== 'string') return;
         const rel = name.split(sep).join('/');
-        if (rel === MANIFEST || rel.endsWith(YOURS) || rel.endsWith('.tmp')) return;
+        // Only tracked copies are synced (`sync` ignores anything else, the manifest and temp files too).
         const copy = join(dir, rel);
         clearTimeout(timers.get(copy));
         timers.set(
           copy,
           setTimeout(() => {
             timers.delete(copy);
-            void sync(copy).catch(() => undefined);
+            void sync(copy);
           }, SETTLE_MS),
         );
       });
@@ -128,6 +131,14 @@ export function createSaveBack(opts: SaveBackOptions) {
 
   /** The copy changed: write it to the repo file if that file is still as the copy started. */
   async function sync(copy: string): Promise<SyncResult> {
+    try {
+      return await syncOnce(copy);
+    } catch {
+      return 'refused';
+    }
+  }
+
+  async function syncOnce(copy: string): Promise<SyncResult> {
     let dir: string | null = null;
     let rel: string | null = null;
     for (const d of dirs.keys()) {
@@ -144,10 +155,11 @@ export function createSaveBack(opts: SaveBackOptions) {
     if (!mine) return 'refused';
     const mineHash = sha(mine);
     if (mineHash === link.base) return 'same';
-    const keepYours = async (): Promise<SyncResult> => {
-      const yours = copy + YOURS;
+    const keepYours = async (reason: SaveConflict['reason'] = 'changed'): Promise<SyncResult> => {
+      const yours = join(dirname(dir!), KEPT, ...rel!.split('/'));
+      await mkdir(dirname(yours), { recursive: true });
       await writeAtomic(yours, mine);
-      conflicts.set(copy, { repo: link.repo, file: link.file, yours });
+      conflicts.set(copy, { repo: link.repo, file: link.file, yours, reason });
       return 'conflict';
     };
     // Gone from the repo, or no longer a plain file inside it: never written, the edit is kept.
@@ -167,7 +179,11 @@ export function createSaveBack(opts: SaveBackOptions) {
       return keepYours();
     } else {
       // In place, not by rename: keeps the file's mode and any hard links.
-      await writeFile(target, mine);
+      try {
+        await writeFile(target, mine);
+      } catch {
+        return keepYours('failed');
+      }
       link.base = mineHash;
     }
     conflicts.delete(copy);

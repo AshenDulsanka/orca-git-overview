@@ -72,7 +72,8 @@ workspace of its own:
 - files are copied to `.orca-overview/files/<repo>/<path>` of the active workspace and opened there.
   Saving the copy writes it to the real repo file, so the change shows in Files and Changes. If the repo
   file changed elsewhere since the copy was opened (or is gone), it is not touched: your version is kept
-  next to the copy as `<name>.yours` and the panel says so. Reopening the file from the panel refreshes
+  under `.orca-overview/kept/<repo>/<path>` and the panel says so (the same happens if writing fails, e.g. a
+  read-only file). Reopening the file from the panel refreshes
   the copy from the repo; close its tab without saving first, or a save of the old tab would count as
   an edit of the new version. Files over 5 MB are not opened.
 
@@ -145,7 +146,7 @@ npm install && npm run typecheck
   important change inside wins: conflict, then modified, deleted, renamed, added, new).
 - **Files is the first tab**, then Changes.
 - **Edits save back**: a copy of a file from a repo outside the workspace writes to the real repo file when
-  saved, unless that file changed elsewhere meanwhile (then the edit is kept as `<name>.yours`).
+  saved, unless that file changed elsewhere meanwhile (then the edit is kept under `.orca-overview/kept/`).
 - Dropdowns are drawn by the panel with Orca's theme colours (the native select was unreadable in dark
   themes).
 

@@ -926,7 +926,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       assertRel(file);
       const st = await lstat(join(repo, file)).catch(() => null);
       if (st?.isSymbolicLink()) throw new Error('link');
-      // Throws for a file gone from the repo too: the edit is then kept as `.yours`, never written.
+      // Throws for a file gone from the repo too: the edit is then kept under `kept/`, never written.
       await assertInside(repo, file);
     },
   });
