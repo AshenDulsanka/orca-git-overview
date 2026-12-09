@@ -1,11 +1,11 @@
 {
-  "version": "1.5.0",
-  "installedAt": "2026-12-08T14:07:09.543Z",
+  "version": "1.5.1",
+  "installedAt": "2026-12-09T09:06:31.029Z",
   "source": "AshenDulsanka/agent-arche",
   "sourceType": "npm",
   "scope": "subagents",
   "platform": "codex",
-  "hash": "sha512-BmMA9Ce/XCu9oloUjGqEpxkQ0dqYybrsNpu8LgYXLQH9AaS6hNGQ21//pMSWRFNSIdgCwOMfDfkSCs/iI19jFg==",
+  "hash": null,
   "selectedSkills": [
     "implement",
     "tdd",
