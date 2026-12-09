@@ -1,0 +1,23 @@
+{
+  "version": "1.5.2",
+  "installedAt": "2026-12-09T09:06:25.161Z",
+  "source": "AshenDulsanka/agent-arche",
+  "sourceType": "npm",
+  "scope": "subagents",
+  "platform": "claude",
+  "hash": null,
+  "selectedSkills": [
+    "implement",
+    "tdd",
+    "diagnosing-bugs",
+    "deslop",
+    "diff-review",
+    "thermo-nuclear-code-quality-review",
+    "security-audit",
+    "git",
+    "handoff",
+    "karpathy-guidelines",
+    "codebase-design",
+    "writing"
+  ]
+}
