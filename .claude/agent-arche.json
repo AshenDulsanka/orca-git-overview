@@ -1,11 +1,11 @@
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "installedAt": "2026-12-09T09:06:25.161Z",
   "source": "AshenDulsanka/agent-arche",
   "sourceType": "npm",
   "scope": "subagents",
   "platform": "claude",
-  "hash": "sha512-7eVkTeFk64QgkcI5t5s2AdCIGj8YwzVQn/x75CraDfV+mYhtMi+9uRwAPhLwszbgXaEUCD2vLMtbJnEbxQVfsA==",
+  "hash": null,
   "selectedSkills": [
     "implement",
     "tdd",
